@@ -24,6 +24,9 @@ pub(super) struct RunGuards {
     subject: String,
     /// From the task's start, so time spent queued is in the audit record.
     started: Instant,
+    /// How long it waited for its workspace, and for whom; `None` without a
+    /// place in line.
+    waited: Option<audit::Waited>,
     lease: Option<workspace_queue::Lease>,
     /// The command's `tools.mutex_groups` gate (SPEC R2.7.2), taken after the
     /// lease and handed on with it.
@@ -52,7 +55,16 @@ impl RunGuards {
     ) -> Option<Self> {
         // From the task's start, so time spent queued is in the audit record.
         let mut guards = Self::held(op_id, subject, None);
-        match super::wait_for_lease(admission.into_ticket(), monitor, op_id, cancel, queue).await {
+        let lease = super::wait_for_lease(
+            admission.into_ticket(),
+            monitor,
+            op_id,
+            cancel,
+            queue,
+            &mut guards.waited,
+        )
+        .await;
+        match lease {
             // Held until the operation ends: until its process tree is gone.
             Ok(lease) => guards.lease = lease,
             Err(ending) => {
@@ -76,6 +88,7 @@ impl RunGuards {
             op_id: op_id.to_string(),
             subject: subject.to_string(),
             started: Instant::now(),
+            waited: None,
             lease,
             mutex: None,
             handoff: None,
@@ -210,6 +223,7 @@ impl RunGuards {
             outcome,
             released.started.elapsed().as_millis() as u64,
             exit_code,
+            released.waited,
         )
         .await;
     }
@@ -223,6 +237,7 @@ impl RunGuards {
             op_id,
             subject,
             started,
+            waited,
             lease,
             mutex,
             handoff,
@@ -241,7 +256,7 @@ impl RunGuards {
         // The gate was taken after the lease: handed on first.
         drop(mutex);
         drop(lease);
-        Released { started }
+        Released { started, waited }
     }
 }
 
@@ -249,6 +264,8 @@ impl RunGuards {
 struct Released {
     /// When the run's clock started, for its audit record's duration.
     started: Instant,
+    /// Its wait for the workspace, for the same record.
+    waited: Option<audit::Waited>,
 }
 
 #[cfg(test)]

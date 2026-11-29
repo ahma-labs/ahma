@@ -199,6 +199,7 @@ impl Adapter {
                 &call.working_dir,
                 &call.program,
                 &call.argv,
+                prepared.admission.audited(&prepared.workspace),
             )
             .await;
             let deps = Deps {
