@@ -109,6 +109,22 @@ impl Admission {
         }
     }
 
+    /// What its `tool_call` audit record says about how it was let in
+    /// (SPEC R-HANDOFF.10): its lane and, with a place in line, why it takes
+    /// its turn and what it does to sources.
+    pub(crate) fn audited(&self, workspace: &Path) -> crate::adapter::audit::Admitted {
+        let ticket = match self {
+            Admission::Exclusive(Some(ticket)) => Some(ticket),
+            _ => None,
+        };
+        crate::adapter::audit::Admitted {
+            lane: Some(self.lane().as_str()),
+            queue_reason: ticket.and_then(|t| t.reason().map(str::to_string)),
+            workspace: Some(workspace.display().to_string()),
+            effect: ticket.map(|t| t.holder.effect.as_str()),
+        }
+    }
+
     /// The place in line the run waits on before it starts, if it has one.
     pub(crate) fn into_ticket(self) -> Option<Ticket> {
         match self {
@@ -135,6 +151,17 @@ pub enum SourceEffect {
     /// Formatters, codemods, checkouts, package managers: an edit racing one
     /// is overwritten or lost, so it is refused.
     RewritesSources,
+}
+
+impl SourceEffect {
+    /// Wire name, as serialised.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceEffect::Unknown => "unknown",
+            SourceEffect::ReadsSources => "reads_sources",
+            SourceEffect::RewritesSources => "rewrites_sources",
+        }
+    }
 }
 
 /// Who holds (or is waiting for) a workspace lease — enough to name it in a
@@ -760,11 +787,17 @@ impl WorkspaceQueue {
                 .unwrap_or_else(|_| path.to_path_buf())
         };
         let Some(holder) = holder else {
+            crate::adapter::audit::record_edit_refused_blocking(path, None, None);
             return Some(edit_refusal(path, &workspace, None, self.source_readers()));
         };
         if !holder.blocks_edit_of(&canonical) {
             return None;
         }
+        crate::adapter::audit::record_edit_refused_blocking(
+            path,
+            Some(&holder.op_id),
+            Some(&holder.title),
+        );
         if self.already_refused(&workspace, &holder.op_id) {
             Some(edit_refusal_again(path, &holder))
         } else {

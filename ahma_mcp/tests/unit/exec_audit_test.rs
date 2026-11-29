@@ -426,6 +426,165 @@ async fn a_mutex_gate_that_gives_up_is_audited_as_the_operation_ended() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// The workspace write queue, after the fact (SPEC R2.7.1, R-HANDOFF.10)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A command that waited for its workspace says so in the log: its lane and
+/// workspace on the call, and on the completion how long it waited and which
+/// operation held the workspace. Without these the log could not tell a slow
+/// command from one that sat in the queue, nor say what to make concurrent.
+#[tokio::test]
+async fn a_queued_command_records_its_lane_its_wait_and_who_held_the_workspace() {
+    use ahma_mcp::adapter::workspace_queue::WorkspaceQueue;
+    let (_dir, scope) = scope_dir();
+    let locks = tempfile::tempdir().expect("lock dir");
+    let adapter = test_adapter(&scope).with_workspace_queue(WorkspaceQueue::with_lock_dir(
+        true,
+        Some(locks.path().join("locks")),
+    ));
+    let limit = TestTimeouts::get(TimeoutCategory::ToolCall).as_secs();
+    let holder = adapter
+        .execute_async_in_dir(
+            "audit_queue_holder",
+            "sleep 2",
+            None,
+            scope.to_str().unwrap(),
+            Some(limit),
+        )
+        .await
+        .expect("dispatch the holder");
+    let waiter = adapter
+        .execute_async_in_dir(
+            "audit_queue_waiter",
+            "echo queued",
+            None,
+            scope.to_str().unwrap(),
+            Some(limit),
+        )
+        .await
+        .expect("dispatch the waiter");
+
+    let ended = |id: String| {
+        move |events: &[Value]| {
+            events
+                .iter()
+                .any(|e| e["operation_id"] == id.as_str() && e["type"] == "tool_complete")
+        }
+    };
+    assert!(wait_until(ended(waiter.clone())).await, "the waiter ends");
+
+    let events = events_for(&waiter).await;
+    let call = &events[0];
+    assert_eq!(call["type"], "tool_call");
+    assert_eq!(call["lane"], "exclusive", "{call}");
+    assert_eq!(
+        call["workspace"],
+        scope.to_string_lossy().as_ref(),
+        "the workspace it queued in: {call}"
+    );
+    assert!(
+        call["effect"].is_string(),
+        "what it does to sources: {call}"
+    );
+
+    let complete = events
+        .iter()
+        .find(|e| e["type"] == "tool_complete")
+        .expect("tool_complete");
+    assert!(
+        complete["queue_wait_ms"].as_u64().is_some_and(|ms| ms > 0),
+        "how long it waited for the workspace: {complete}"
+    );
+    assert_eq!(
+        complete["holder_op"], holder,
+        "which operation held it: {complete}"
+    );
+    assert!(
+        complete["holder_title"]
+            .as_str()
+            .is_some_and(|t| t.contains("audit_queue_holder") || t.contains("sleep")),
+        "…and what that was, as `ahma queue` names it: {complete}"
+    );
+
+    // The holder waited for no one: a wait of zero, and no holder named.
+    assert!(wait_until(ended(holder.clone())).await, "the holder ends");
+    let held = events_for(&holder)
+        .await
+        .into_iter()
+        .find(|e| e["type"] == "tool_complete")
+        .expect("tool_complete");
+    assert_eq!(held["queue_wait_ms"], 0, "{held}");
+    assert!(held.get("holder_op").is_none(), "{held}");
+}
+
+/// A command that takes no place in line records its lane and no wait.
+#[tokio::test]
+async fn a_command_outside_the_queue_records_its_lane_and_no_wait() {
+    use ahma_mcp::adapter::workspace_queue::WorkspaceQueue;
+    let (_dir, scope) = scope_dir();
+    let locks = tempfile::tempdir().expect("lock dir");
+    let adapter = test_adapter(&scope).with_workspace_queue(WorkspaceQueue::with_lock_dir(
+        false,
+        Some(locks.path().join("locks")),
+    ));
+    let op_id = dispatch_echo_with_args(&adapter, &scope, vec![json!("unqueued")]).await;
+    assert!(
+        wait_until(|events| events
+            .iter()
+            .any(|e| e["operation_id"] == op_id.as_str() && e["type"] == "tool_complete"))
+        .await,
+        "it ends"
+    );
+    let events = events_for(&op_id).await;
+    assert_eq!(events[0]["lane"], "exclusive", "{events:?}");
+    assert!(
+        events[1].get("queue_wait_ms").is_none(),
+        "no place in line, so no wait to report: {events:?}"
+    );
+}
+
+/// An edit ahma refused because a writer held the workspace (SPEC R2.7.8) is
+/// recorded, naming the file and the holder: refusals are the other half of
+/// what the queue costs, and leave no other trace.
+#[tokio::test]
+async fn an_edit_refused_for_a_running_writer_is_recorded() {
+    use ahma_mcp::adapter::workspace_queue::{HolderInfo, WorkspaceQueue};
+    audit_log_path();
+    let (_dir, scope) = scope_dir();
+    tokio::fs::create_dir_all(scope.join(".git"))
+        .await
+        .expect("a repository");
+    let locks = tempfile::tempdir().expect("lock dir");
+    let queue = WorkspaceQueue::with_lock_dir(true, Some(locks.path().join("locks")));
+    let ticket = queue
+        .enqueue(&scope, HolderInfo::new("op_audit_fmt", "cargo fmt --all"))
+        .expect("a place in line");
+    let _lease = ticket
+        .acquire(&tokio_util::sync::CancellationToken::new(), &|_| {})
+        .await
+        .expect("the lease");
+
+    let target = scope.join("src").join("lib.rs");
+    assert!(
+        queue.edit_conflict(&target, &[]).is_some(),
+        "a formatter holds the workspace, so the edit is refused"
+    );
+    let events = read_events().await;
+    let refused = events
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "edit_refused" && e["holder_op"] == "op_audit_fmt")
+        .expect("the refusal is in the audit log");
+    assert!(
+        refused["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("lib.rs")),
+        "{refused}"
+    );
+    assert_eq!(refused["holder_title"], "cargo fmt --all", "{refused}");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Redaction
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -632,6 +791,9 @@ async fn an_unwritable_audit_log_does_not_fail_the_operation() {
         duration_ms: 1,
         exit_code: Some(0),
         outcome: Some("completed".into()),
+        queue_wait_ms: None,
+        holder_op: None,
+        holder_title: None,
     };
     assert!(
         log.emit(event.clone()).await.is_err(),

@@ -165,6 +165,21 @@ pub enum AuditEventKind {
         /// The writable sandbox roots the command ran under.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         scopes: Vec<String>,
+        /// Its workspace-queue lane (SPEC R2.7.4): `exclusive`, `read_only`
+        /// or `service`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+        /// Why it takes its turn at all (SPEC R2.7.3), when that was worked
+        /// out: the construct, program or redirection that made it exclusive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_reason: Option<String>,
+        /// The workspace it is ordered in (SPEC R2.7.2).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        /// What it does to the workspace's sources (SPEC R2.7.8):
+        /// `unknown`, `reads_sources` or `rewrites_sources`. Exclusive only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effect: Option<String>,
     },
 
     /// A terminal hook decided what to do with a harness's native shell
@@ -197,6 +212,18 @@ pub enum AuditEventKind {
         /// Terminal status name (`completed`, `failed`, `timed_out`, `cancelled`).
         #[serde(skip_serializing_if = "Option::is_none")]
         outcome: Option<String>,
+        /// How long it waited for its workspace (SPEC R2.7.1), `0` when it
+        /// waited for no one; absent when it took no place in line (a
+        /// read-only or service run, or the queue is off). Included in
+        /// `duration_ms`, which runs from the call's arrival.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_wait_ms: Option<u64>,
+        /// The operation that held the workspace when it first had to wait.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder_op: Option<String>,
+        /// That operation's command, redacted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder_title: Option<String>,
     },
 
     /// The agent wrote a file that a component *outside* the sandbox will execute
@@ -248,6 +275,20 @@ pub enum AuditEventKind {
         /// What will execute it, and when.
         trigger: String,
         tool_name: String,
+    },
+
+    /// An edit was refused because a command that may rewrite sources held
+    /// its workspace (SPEC R2.7.8): by ahma's own file tools or a harness's
+    /// edit guard.
+    EditRefused {
+        /// The file the edit was for.
+        path: String,
+        /// The operation holding the workspace, when its record was readable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder_op: Option<String>,
+        /// That operation's command, redacted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder_title: Option<String>,
     },
 
     /// The link broker opened a web link a command asked for in the human's
@@ -483,6 +524,38 @@ impl AuditLog {
         }
     }
 
+    /// [`Self::record`] for a caller with no async runtime: one blocking
+    /// `O_APPEND` write, the same line and the same atomicity. Skips the
+    /// rotation check, which the next async event makes.
+    pub fn record_blocking(&self, kind: AuditEventKind) {
+        use std::io::Write as _;
+        let event = AuditEvent {
+            timestamp: ahma_common::timestamp::rfc3339_utc_now(),
+            trace_id: None,
+            kind,
+        };
+        let written = serde_json::to_string(&event)
+            .map_err(std::io::Error::other)
+            .and_then(|mut line| {
+                line.push('\n');
+                if let Some(parent) = self.path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?
+                    .write_all(line.as_bytes())
+            });
+        if let Err(e) = written {
+            tracing::warn!(
+                audit_log = %self.path.display(),
+                error = %e,
+                "audit event could not be written; it will be missing from the audit trail"
+            );
+        }
+    }
+
     /// Append one event, degrading gracefully.
     ///
     /// Never returns an error and never panics.  A failure is reported at `warn`
@@ -591,6 +664,24 @@ pub async fn record_sandbox_denial(
     .await;
 }
 
+/// How a call was let into its workspace (SPEC R2.7), for its `tool_call`.
+#[derive(Debug, Clone, Default)]
+pub struct Admitted {
+    pub lane: Option<&'static str>,
+    pub queue_reason: Option<String>,
+    pub workspace: Option<String>,
+    pub effect: Option<&'static str>,
+}
+
+/// How long a run waited for its workspace and for whom (SPEC R2.7.1), for
+/// its `tool_complete`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Waited {
+    pub ms: u64,
+    pub holder_op: Option<String>,
+    pub holder_title: Option<String>,
+}
+
 /// Record a `tool_call` **before** the process is spawned.
 pub async fn record_tool_call(
     operation_id: &str,
@@ -599,6 +690,7 @@ pub async fn record_tool_call(
     working_dir: &str,
     program: &str,
     argv: &[String],
+    admitted: Admitted,
 ) {
     let identity = crate::hub_reporter::current_identity();
     record(AuditEventKind::ToolCall {
@@ -610,8 +702,32 @@ pub async fn record_tool_call(
         session_id: identity.session_id,
         client: identity.client,
         scopes: identity.scopes,
+        lane: admitted.lane.map(str::to_string),
+        queue_reason: admitted
+            .queue_reason
+            .map(|r| redact_and_bound(&r, MAX_ARGS_SUMMARY_CHARS)),
+        workspace: admitted
+            .workspace
+            .map(|w| redact_and_bound(&w, MAX_WORKING_DIR_CHARS)),
+        effect: admitted.effect.map(str::to_string),
     })
     .await;
+}
+
+/// Record an edit refused for a running writer (SPEC R2.7.8). Synchronous:
+/// the edit guard runs in a hook process with no runtime, and its decision
+/// is already made of small blocking file operations. Never fails the edit
+/// decision; a write error is a `warn`, as for [`AuditLog::record`].
+pub fn record_edit_refused_blocking(
+    path: &Path,
+    holder_op: Option<&str>,
+    holder_title: Option<&str>,
+) {
+    audit_log().record_blocking(AuditEventKind::EditRefused {
+        path: redact_and_bound(&path.display().to_string(), MAX_ARGS_SUMMARY_CHARS),
+        holder_op: holder_op.map(str::to_string),
+        holder_title: holder_title.map(|t| redact_and_bound(t, MAX_ARGS_SUMMARY_CHARS)),
+    });
 }
 
 /// Record a terminal hook's decision about a native shell command.
@@ -632,19 +748,30 @@ pub async fn record_hook_decision(
     .await;
 }
 
-/// Record the matching `tool_complete`.
+/// Record the matching `tool_complete`. `waited` is `None` for a run that
+/// took no place in line.
 pub async fn record_tool_complete(
     operation_id: &str,
     outcome: Outcome,
     duration_ms: u64,
     exit_code: Option<i32>,
+    waited: Option<Waited>,
 ) {
+    let waited = waited.map(|w| Waited {
+        holder_title: w
+            .holder_title
+            .map(|t| redact_and_bound(&t, MAX_ARGS_SUMMARY_CHARS)),
+        ..w
+    });
     record(AuditEventKind::ToolComplete {
         operation_id: operation_id.to_string(),
         success: outcome.is_success(),
         duration_ms,
         exit_code,
         outcome: Some(outcome.as_str().to_string()),
+        queue_wait_ms: waited.as_ref().map(|w| w.ms),
+        holder_op: waited.as_ref().and_then(|w| w.holder_op.clone()),
+        holder_title: waited.and_then(|w| w.holder_title),
     })
     .await;
 }
@@ -680,6 +807,10 @@ mod tests {
             session_id: Some("sess-1".into()),
             client: Some("claude-code".into()),
             scopes: vec!["/w".into()],
+            lane: None,
+            queue_reason: None,
+            workspace: None,
+            effect: None,
         })
         .await
         .unwrap();
@@ -689,6 +820,9 @@ mod tests {
             duration_ms: 12,
             exit_code: Some(0),
             outcome: Some("completed".into()),
+            queue_wait_ms: None,
+            holder_op: None,
+            holder_title: None,
         })
         .await
         .unwrap();
@@ -721,6 +855,9 @@ mod tests {
             duration_ms: 1,
             exit_code: Some(0),
             outcome: Some("completed".into()),
+            queue_wait_ms: None,
+            holder_op: None,
+            holder_title: None,
         })
         .await
         .unwrap();
@@ -782,6 +919,10 @@ mod tests {
             session_id: None,
             client: None,
             scopes: vec![],
+            lane: None,
+            queue_reason: None,
+            workspace: None,
+            effect: None,
         })
         .await
         .unwrap();
@@ -791,6 +932,9 @@ mod tests {
             duration_ms: 9,
             exit_code: Some(101),
             outcome: Some("failed".into()),
+            queue_wait_ms: None,
+            holder_op: None,
+            holder_title: None,
         })
         .await
         .unwrap();
@@ -908,6 +1052,10 @@ mod tests {
                 session_id: None,
                 client: None,
                 scopes: vec![],
+                lane: None,
+                queue_reason: None,
+                workspace: None,
+                effect: None,
             })
             .await;
 
@@ -952,6 +1100,9 @@ mod tests {
             duration_ms: 1,
             exit_code: Some(0),
             outcome: Some("completed".into()),
+            queue_wait_ms: None,
+            holder_op: None,
+            holder_title: None,
         }
     }
 
@@ -1091,6 +1242,10 @@ mod tests {
                     session_id: None,
                     client: None,
                     scopes: vec![],
+                    lane: None,
+                    queue_reason: None,
+                    workspace: None,
+                    effect: None,
                 })
                 .await;
                 log.record(AuditEventKind::ToolComplete {
@@ -1099,6 +1254,9 @@ mod tests {
                     duration_ms: 1,
                     exit_code: Some(0),
                     outcome: Some("completed".into()),
+                    queue_wait_ms: None,
+                    holder_op: None,
+                    holder_title: None,
                 })
                 .await;
             }));

@@ -1672,6 +1672,7 @@ async fn wait_for_lease(
     op_id: &str,
     cancel: &tokio_util::sync::CancellationToken,
     queue: Option<&QueueWait>,
+    waited: &mut Option<audit::Waited>,
 ) -> Result<Option<workspace_queue::Lease>, Terminal> {
     let Some(ticket) = ticket else {
         return Ok(None);
@@ -1680,9 +1681,19 @@ async fn wait_for_lease(
     let waiting = ticket.title().to_string();
     let reason = ticket.reason().map(str::to_string);
     let last_ahead = parking_lot::Mutex::new(Vec::new());
+    // Who held the workspace when this run first had to wait, for its audit
+    // record (SPEC R-HANDOFF.10).
+    // `observe` is called only when the turn did not come at once, so its
+    // first call is the start of a real wait.
+    let first_holder = parking_lot::Mutex::new(None::<workspace_queue::HolderInfo>);
+    let had_to_wait = std::sync::atomic::AtomicBool::new(false);
     let announced = std::sync::atomic::AtomicBool::new(false);
     let observe = |ahead: &[workspace_queue::HolderInfo]| {
         monitor.try_note_liveness(op_id);
+        had_to_wait.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(first) = ahead.first() {
+            first_holder.lock().get_or_insert_with(|| first.clone());
+        }
         let message = queued_message(Some(&waiting), reason.as_deref(), ahead);
         if let Some(queue) = queue {
             *last_ahead.lock() = ahead.to_vec();
@@ -1707,13 +1718,25 @@ async fn wait_for_lease(
                     queue.limit.as_secs(),
                     queued_message(Some(&waiting), reason.as_deref(), &ahead)
                 ))
-            })?,
-        None => ticket.acquire(cancel, &observe).await,
+            }),
+        None => Ok(ticket.acquire(cancel, &observe).await),
     };
-    let lease = acquired.map_err(|_| cancelled())?;
-    let waited = started.elapsed();
-    if waited >= QUEUE_WAIT_WORTH_REPORTING {
-        monitor.left_queue(op_id, waited).await;
+    let elapsed = started.elapsed();
+    // Recorded however the wait ended: one given up or cancelled while
+    // queued is the costliest kind, and must not vanish from the record.
+    let holder = first_holder.lock().take();
+    *waited = Some(audit::Waited {
+        ms: if had_to_wait.load(std::sync::atomic::Ordering::Relaxed) {
+            (elapsed.as_millis() as u64).max(1)
+        } else {
+            0
+        },
+        holder_op: holder.as_ref().map(|h| h.op_id.clone()),
+        holder_title: holder.map(|h| h.title),
+    });
+    let lease = acquired?.map_err(|_| cancelled())?;
+    if elapsed >= QUEUE_WAIT_WORTH_REPORTING {
+        monitor.left_queue(op_id, elapsed).await;
     }
     Ok(Some(lease))
 }

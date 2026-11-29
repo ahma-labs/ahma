@@ -44,7 +44,11 @@ losing power still leaves this record — a `tool_call` with no matching
   "command": "/bin/zsh -c cargo nextest run",
   "session_id": "03a8d1a1-14ac-4cc2-b9b0-37524b550659",
   "client": "claude-code",
-  "scopes": ["/Users/me/github/project"]
+  "scopes": ["/Users/me/github/project"],
+  "lane": "exclusive",
+  "queue_reason": "it has a heredoc (`<<`), which ahma cannot read",
+  "workspace": "/Users/me/github/project",
+  "effect": "reads_sources"
 }
 ```
 
@@ -54,6 +58,14 @@ argument construction, and shell selection — not the request that produced it.
 sandbox allowed at the time, so a human reading one checkout's log can tell three
 agents sharing it apart (SPEC R5.4). They are absent when the session has not
 committed a scope yet.
+
+`lane`, `queue_reason`, `workspace` and `effect` say how the call was let into its
+workspace ([workspace-queue.md](workspace-queue.md), SPEC R2.7): its lane
+(`exclusive`, `read_only` or `service`), why an exclusive command takes its turn at
+all, the workspace it is ordered in, and what it does to sources (`unknown`,
+`reads_sources`, `rewrites_sources`; exclusive only). `queue_reason` is absent when
+there is nothing to explain (a tool that declared itself exclusive, a PTY or session
+command), and `effect` when the queue is off.
 
 ### `hook_decision`
 
@@ -91,7 +103,10 @@ Written on every terminal path: exit, failure, timeout, cancellation.
   "success": false,
   "duration_ms": 28771,
   "exit_code": 101,
-  "outcome": "failed"
+  "outcome": "failed",
+  "queue_wait_ms": 41210,
+  "holder_op": "op_40_cargo",
+  "holder_title": "cargo fmt --all && cargo clippy --all-targets"
 }
 ```
 
@@ -99,6 +114,31 @@ Written on every terminal path: exit, failure, timeout, cancellation.
 state the operation itself ended in: a command that gave up waiting for its
 `tools.mutex_groups` gate ended `Failed`, so it is `failed` here. `exit_code` is absent
 when the process was killed rather than allowed to exit.
+
+`queue_wait_ms` is how long the command waited for its workspace (SPEC R2.7.1): `0`
+when its turn came at once, absent when it took no place in line (a read-only or
+service command, or `tools.workspace_queue = false`). It is part of `duration_ms`,
+which runs from the call's arrival, so the command itself ran for the difference.
+`holder_op` and `holder_title` name the operation holding the workspace when it
+first had to wait. A command that was never run because its turn did not come in
+time (`Not run: …`) or was cancelled while queued still records its wait, since it is
+the costliest kind.
+
+### `edit_refused`
+
+An edit refused because a command that may rewrite sources held its workspace (SPEC
+R2.7.8), by ahma's own file tools or a harness's edit guard. The holder is absent
+when its record could not be read.
+
+```json
+{
+  "timestamp": "2026-11-29T10:02:11.402+00:00",
+  "type": "edit_refused",
+  "path": "/Users/me/github/project/src/lib.rs",
+  "holder_op": "op_40_cargo",
+  "holder_title": "cargo fmt --all"
+}
+```
 
 ### `trust_handoff_disclosure`
 
