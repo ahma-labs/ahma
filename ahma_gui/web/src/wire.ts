@@ -295,6 +295,7 @@ export type Gate =
       sections: GateSection[];
       options: GateOption[];
       advice: string | null;
+      confirm: GateConfirm | null;
     }
   | {
       kind: "web";
@@ -303,6 +304,7 @@ export type Gate =
       url: string;
       tool: string | null;
       options: GateOption[];
+      confirm: GateConfirm | null;
     }
   | {
       kind: "link";
@@ -315,6 +317,7 @@ export type Gate =
       text: string;
       note: string;
       options: GateOption[];
+      confirm: GateConfirm | null;
     }
   | {
       kind: "tool";
@@ -323,11 +326,29 @@ export type Gate =
       description: string;
       note: string | null;
       options: GateOption[];
+      confirm: GateConfirm | null;
     };
 
 export interface GateSection {
   heading: string;
   body: string;
+}
+
+/**
+ * The second step of a saving answer (SPEC R-GUI.16): what the answer writes
+ * and where, in the server's words. Present only after that answer was pressed
+ * once. Every string here is the server's; the page writes none of them.
+ */
+export interface GateConfirm {
+  /** The `GateOption.value` the step is for. Saving sends that answer again. */
+  value: string;
+  heading: string;
+  /** May hold newlines. */
+  text: string;
+  /** What to read before the text. */
+  warning: string | null;
+  /** The label of the button that saves. */
+  save_label: string;
 }
 
 export interface GateOption {
@@ -340,10 +361,19 @@ export interface GateOption {
 
 // ── Page → server ──
 
-export type WireWebAnswer = "deny" | "once" | "session";
-/** A hooked command's refused link: nothing saved, and nothing waits for "this time". */
-export type WireLinkAnswer = "deny" | "session";
-export type WireToolAnswer = "reject" | "once";
+// An answer that is saved (`always`, a lasting link answer) can be said; the
+// server decides whether this session may give it (SPEC R-GUI.9), and where it
+// may, it takes a second step (R-GUI.16).
+export type WireWebAnswer = "deny" | "once" | "session" | "always";
+/** A hooked command's refused link. Nothing waits for "this time", so it is not an answer. */
+export type WireLinkAnswer =
+  | "deny"
+  | "session"
+  | "always-site-this-repo"
+  | "always-site-all-repos"
+  | "always-domain-this-repo"
+  | "always-any-site-this-repo";
+export type WireToolAnswer = "reject" | "once" | "always";
 
 export type WireIntent =
   | { type: "submit"; text: string }

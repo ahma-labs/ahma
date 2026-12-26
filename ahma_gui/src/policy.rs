@@ -319,10 +319,11 @@ pub const DESKTOP_REFUSED: &[CommandRefusal] = &[
 /// so nothing but that window can send it a word (R-DESK.2). It runs the host
 /// shell and the commands that save.
 ///
-/// It does not save an *answer* yet. The page cannot show the line that says
-/// what a saved answer writes, nor ask for `always` twice, so an `always`
-/// there would be a button that fails; the folder-trust question is not on
-/// the page either.
+/// It does not save an *answer* yet. The page draws the step that shows what
+/// a saved answer writes and asks for it a second time (SPEC R-GUI.16), and
+/// the page's server holds that step to its tab, but no session is given the
+/// answer until that has been checked by hand in the window; the folder-trust
+/// question is not on the page either.
 pub const fn desktop_capabilities() -> Capabilities {
     Capabilities {
         host_commands: true,

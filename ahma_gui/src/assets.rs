@@ -53,6 +53,11 @@ pub const ASSETS: &[Asset] = &[
         body: include_str!("../web/dist/api.js").as_bytes(),
     },
     Asset {
+        path: "/dist/confirm.js",
+        content_type: JS,
+        body: include_str!("../web/dist/confirm.js").as_bytes(),
+    },
+    Asset {
         path: "/dist/dialog.js",
         content_type: JS,
         body: include_str!("../web/dist/dialog.js").as_bytes(),

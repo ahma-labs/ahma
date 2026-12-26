@@ -202,10 +202,10 @@ fn intent_error(e: IntentError) -> Response {
             "not_armed",
             "Read the question first: it can be answered a moment after it is shown here.",
         ),
-        IntentError::NeedsConfirm => (
+        IntentError::SaveLineNotRead => (
             StatusCode::CONFLICT,
-            "needs_confirm",
-            "That answer needs a second step.",
+            "save_line_not_read",
+            "Read what this answer saves first: it can be saved a moment after it is shown here.",
         ),
         IntentError::NotOffered => (
             StatusCode::BAD_REQUEST,
@@ -223,6 +223,10 @@ fn intent_error(e: IntentError) -> Response {
             "turn_running",
             "A reply is still coming. Stop it, or wait for it, then try again.",
         ),
+        // Not a failure: the first press of an answer that is saved opened
+        // its step (SPEC R-GUI.16). Nothing was saved, and there is nothing
+        // to say, since the step arrives as the changed `gates` region.
+        IntentError::NeedsConfirm => return StatusCode::ACCEPTED.into_response(),
     };
     error(status, code, message)
 }
@@ -1283,15 +1287,18 @@ mod tests {
 
     // ── intents and reports ──────────────────────────────────────────────────
 
-    /// A request the page cannot make — an unknown intent, an extra field, a
-    /// persistent answer — is a 400 before it reaches the session.
+    /// A request the page cannot make (an unknown intent, an extra field, an
+    /// answer no question has) is a 400 before it reaches the session. An
+    /// answer that is saved is not one of these (SPEC R-GUI.16): it reaches
+    /// the session, which decides whether it may be given (R-GUI.9).
     #[tokio::test]
     async fn an_intent_outside_the_allow_list_never_reaches_the_session() {
         let mut h = harness();
         let token = paired(&h).await;
         for bad in [
             r#"{"type":"run_host_command","command":"id"}"#,
-            r#"{"type":"answer_web_approval","decision_id":"d","answer":"always"}"#,
+            r#"{"type":"answer_web_approval","decision_id":"d","answer":"forever"}"#,
+            r#"{"type":"answer_web_approval","decision_id":"d","answer":"always","confirmed":true}"#,
             r#"{"type":"submit","text":"x","persist":true}"#,
             r#"not json"#,
         ] {
@@ -1302,7 +1309,10 @@ mod tests {
     }
 
     /// An accepted intent is the session's to answer; its refusal reaches the
-    /// page as the typed error the contract names.
+    /// page as the typed error the contract names. The first press of an
+    /// answer that is saved is not a refusal (SPEC R-GUI.16): it is a 202
+    /// with no body, so the page shows no error and draws the step it is
+    /// sent. A press that would save too early is a refusal, in words.
     #[tokio::test]
     async fn the_sessions_answer_to_an_intent_is_the_pages() {
         let mut h = harness();
@@ -1332,10 +1342,11 @@ mod tests {
                 StatusCode::CONFLICT,
                 "A reply is still coming. Stop it, or wait",
             ),
+            (Err(IntentError::NeedsConfirm), StatusCode::ACCEPTED, ""),
             (
-                Err(IntentError::NeedsConfirm),
+                Err(IntentError::SaveLineNotRead),
                 StatusCode::CONFLICT,
-                "needs_confirm",
+                "Read what this answer saves first",
             ),
         ] {
             let request = send(
@@ -1353,8 +1364,10 @@ mod tests {
             };
             let (r, ()) = tokio::join!(request, answer);
             assert_eq!(r.status(), status, "{code}");
-            if !code.is_empty() {
-                let body = String::from_utf8(collect(r.into_body()).await).unwrap();
+            let body = String::from_utf8(collect(r.into_body()).await).unwrap();
+            if code.is_empty() {
+                assert!(body.is_empty(), "nothing is said: {body}");
+            } else {
                 assert!(body.contains(code), "{body}");
             }
         }

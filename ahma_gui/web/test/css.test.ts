@@ -68,3 +68,11 @@ test("the file list's rows scroll, and its keys stay on its bottom edge", () => 
   assert.equal(list.get("min-height"), "0");
   assert.equal(declarations(".mention-keys").get("flex"), "0 0 auto");
 });
+
+// SPEC R-GUI.16: what a saved answer writes is sent as lines (a settings table,
+// then its row). Without this the browser folds them into one run of text, and
+// the row can no longer be told from the table it goes in.
+test("the step of a saved answer keeps the server's line breaks", () => {
+  assert.equal(declarations(".gate-confirm-text").get("white-space"), "pre-wrap");
+  assert.equal(declarations(".gate-confirm-warning").get("white-space"), "pre-wrap");
+});
