@@ -215,6 +215,38 @@ pub fn redact_sensitive_text(text: &str) -> String {
         .join("\n")
 }
 
+/// Text ahma did not write, made safe for one log line (root SPEC R-LOG.10):
+/// on one line, through [`redact_sensitive_line`], then clipped to `max_chars`
+/// characters with a note of how much was cut.
+///
+/// It is for text whose length and content are someone else's choice: a line
+/// a worker printed where a frame was expected, the request line a sandboxed
+/// command sent to the egress proxy, the body a remote server answered an
+/// error with. Control characters, line breaks included, become spaces first,
+/// because the redaction rules work on a line and a log entry must stay one
+/// line. The text is redacted before it is clipped, so a secret cut in two by
+/// the limit cannot leave its first half behind.
+pub fn safe_log_text(raw: &str, max_chars: usize) -> String {
+    let one_line: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let redacted = redact_sensitive_line(&one_line);
+    // Byte offset of the first character past the limit, if there is one.
+    let cut = redacted.char_indices().nth(max_chars).map(|(at, _)| at);
+    match cut {
+        None => redacted,
+        Some(cut) => {
+            let dropped = redacted[cut..].chars().count();
+            format!(
+                "{}… [{dropped} more characters not shown]",
+                &redacted[..cut]
+            )
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // LogLevel
 // ---------------------------------------------------------------------------
@@ -1569,5 +1601,61 @@ mod tests {
         assert!(!formatted.contains("my-real-key"));
         assert!(!formatted.contains("secret-token-value"));
         assert!(formatted.contains("[REDACTED]"));
+    }
+
+    // -----------------------------------------------------------------------
+    // safe_log_text (root SPEC R-LOG.10)
+    // -----------------------------------------------------------------------
+
+    /// A made-up value, long enough for the bearer rule.
+    const LOG_TEXT_CANARY: &str = "CANARYvalue0123456789";
+
+    #[test]
+    fn safe_log_text_leaves_a_short_clean_line_alone() {
+        assert_eq!(
+            safe_log_text("  short and clean \n", 200),
+            "short and clean"
+        );
+    }
+
+    /// The limit counts characters, not bytes: a cut never lands inside one.
+    #[test]
+    fn safe_log_text_clips_by_characters_and_says_how_much_was_cut() {
+        let note = "… [50 more characters not shown]";
+        let text = safe_log_text(&"é".repeat(250), 200);
+        assert!(text.starts_with(&"é".repeat(200)));
+        assert!(text.ends_with(note), "the cut is not noted");
+        assert_eq!(text.chars().count(), 200 + note.chars().count());
+    }
+
+    /// Redaction runs before the clip. Clipped first, a secret that straddles
+    /// the limit would keep its first characters and no longer match a rule.
+    #[test]
+    fn safe_log_text_redacts_before_it_clips() {
+        // 185 + " Bearer " puts the first seven characters of the value inside
+        // the limit: one fewer than the bearer rule needs to match.
+        let raw = format!("{} Bearer {LOG_TEXT_CANARY} trailing", "a".repeat(185));
+        let text = safe_log_text(&raw, 200);
+        assert!(
+            !text.contains("CANARY"),
+            "the part of the value inside the limit was kept"
+        );
+    }
+
+    /// A rule cannot be dodged by a line break between a header and its value,
+    /// and no control character reaches the log.
+    #[test]
+    fn safe_log_text_is_one_line_without_control_characters() {
+        let raw = format!("Authorization:\r\nBearer {LOG_TEXT_CANARY}\x1b[0m\ttail");
+        let text = safe_log_text(&raw, 200);
+        assert!(
+            !text.contains("CANARY"),
+            "the value survived the line break"
+        );
+        assert!(
+            !text.chars().any(char::is_control),
+            "a control character was kept"
+        );
+        assert!(text.ends_with("tail"), "text after the value was lost");
     }
 }

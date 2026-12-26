@@ -28,7 +28,7 @@
 use crate::error::{BridgeError, Result};
 use crate::session::{
     DEFAULT_HANDSHAKE_TIMEOUT_SECS, DEFAULT_MAX_SESSIONS, DEFAULT_REQUEST_TIMEOUT_SECS,
-    DEFAULT_TOOL_CALL_TIMEOUT_SECS, SessionManager, SessionManagerConfig,
+    DEFAULT_TOOL_CALL_TIMEOUT_SECS, SessionLabel, SessionManager, SessionManagerConfig,
 };
 use ahma_common::hub::RestartMode;
 pub use ahma_common::hub_history::StopReason;
@@ -1672,11 +1672,11 @@ async fn handle_session_delete(
         return (StatusCode::BAD_REQUEST, "Missing Mcp-Session-Id header").into_response();
     };
 
-    info!(session_id = %session_id, "Session termination requested via HTTP DELETE");
+    info!(session = %SessionLabel(&session_id), "Session termination requested via HTTP DELETE");
 
     // Check if session exists before terminating
     if !state.session_manager.session_exists(&session_id) {
-        debug!(session_id = %session_id, "Session not found for DELETE request");
+        debug!(session = %SessionLabel(&session_id), "Session not found for DELETE request");
         return StatusCode::NOT_FOUND.into_response();
     }
 
@@ -1690,11 +1690,11 @@ async fn handle_session_delete(
         .await
     {
         Ok(()) => {
-            info!(session_id = %session_id, "Session terminated successfully");
+            info!(session = %SessionLabel(&session_id), "Session terminated successfully");
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => {
-            error!(session_id = %session_id, "Failed to terminate session: {}", e);
+            error!(session = %SessionLabel(&session_id), "Failed to terminate session: {}", e);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed to terminate session: {}", e),
@@ -1773,13 +1773,13 @@ impl<S> Drop for CleanupStream<S> {
                 }
                 if session.has_pending_requests() {
                     tracing::info!(
-                        session_id = %session_id,
+                        session = %SessionLabel(&session_id),
                         "SSE stream dropped, but pending requests remain in flight; preserving session"
                     );
                     return;
                 }
                 tracing::info!(
-                    session_id = %session_id,
+                    session = %SessionLabel(&session_id),
                     "No active SSE subscribers and no in-flight requests after disconnect grace period - terminating session"
                 );
                 let _ = session_manager
@@ -1811,14 +1811,14 @@ fn resolve_sse_session(
         debug!("SSE request without session ID header - returning 404");
         return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
     };
-    debug!(session_id = %session_id, "SSE GET request received with session header");
+    debug!(session = %SessionLabel(&session_id), "SSE GET request received with session header");
 
     match state.session_manager.get_session(&session_id) {
         Some(session) if !session.is_terminated() => Ok((session_id, session)),
         _ => {
             if let Some(info) = state.session_manager.terminated_session_info(&session_id) {
                 tracing::warn!(
-                    session_id = %session_id,
+                    session = %SessionLabel(&session_id),
                     reason = ?info.reason,
                     elapsed_secs = info.terminated_at.elapsed().as_secs(),
                     "SSE GET request received for terminated session"
@@ -1845,7 +1845,9 @@ async fn signal_sse_connected(
                 .await
         }
         Ok(false) => {}
-        Err(e) => warn!(session_id = %session_id, "Failed to mark SSE connected: {}", e),
+        Err(e) => {
+            warn!(session = %SessionLabel(session_id), "Failed to mark SSE connected: {}", e)
+        }
     }
 
     // Tell the subprocess it now has a live push channel — unconditionally
@@ -1856,7 +1858,7 @@ async fn signal_sse_connected(
     // permanent disconnect instead terminates the whole session (and its
     // subprocess) via `CleanupStream::drop`.
     if let Err(e) = session.send_push_channel_changed(true).await {
-        warn!(session_id = %session_id, "Failed to notify subprocess of live push channel: {}", e);
+        warn!(session = %SessionLabel(session_id), "Failed to notify subprocess of live push channel: {}", e);
     }
 }
 
@@ -1866,7 +1868,7 @@ async fn handle_sse_stream(State(state): State<Arc<BridgeState>>, headers: Heade
         Err(rejection) => return *rejection,
     };
 
-    info!(session_id = %session_id, "SSE stream opened");
+    info!(session = %SessionLabel(&session_id), "SSE stream opened");
 
     // Subscribe to the session's broadcast channel BEFORE reading history
     // to prevent gaps between replay and live events.
@@ -1886,7 +1888,7 @@ async fn handle_sse_stream(State(state): State<Arc<BridgeState>>, headers: Heade
         .map(|id| {
             let events = session.replay_events_after(id);
             debug!(
-                session_id = %session_id,
+                session = %SessionLabel(&session_id),
                 last_event_id = id,
                 replay_count = events.len(),
                 "Replaying missed SSE events"

@@ -29,6 +29,7 @@ use ahma_common::http_retry::{
 use ahma_common::mcp_methods::{INITIALIZED_METHOD, ROOTS_LIST_METHOD, SANDBOX_CONFIGURED_METHOD};
 use ahma_common::mcp_protocol::{MCP_PROTOCOL_VERSION_HEADER, negotiated_protocol_version};
 use ahma_common::sse::{event_data_to_json, pop_next_sse_event};
+use ahma_log_monitor::safe_log_text;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -159,7 +160,7 @@ impl std::fmt::Debug for StreamableHttpMcpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamableHttpMcpClient")
             .field("mcp_url", &self.mcp_url)
-            .field("session_id", &self.session_id)
+            .field("session", &session_label(&self.session_id))
             .field("protocol_version", &self.protocol_version)
             .finish_non_exhaustive()
     }
@@ -376,6 +377,7 @@ impl StreamableHttpMcpClient {
         let status = resp.status();
         if let Some(failure) = classify_status(status) {
             let body = resp.text().await.unwrap_or_default();
+            let body = safe_log_text(&body, ERROR_BODY_MAX_CHARS);
             return Err(ServiceError::new(
                 &mcp_service_name(&self.mcp_url),
                 failure,
@@ -489,20 +491,47 @@ pub fn parse_tools_list(val: &Value) -> Vec<ToolDescriptor> {
         .unwrap_or_default()
 }
 
-/// Step 1 of the handshake: POST `initialize` (no session header) and extract
-/// the `mcp-session-id` response header.
-///
+/// Longest part of a server's error body kept in an error, in characters (root
+/// SPEC R-LOG.10).
+const ERROR_BODY_MAX_CHARS: usize = 300;
+
+/// Longest part of the body of a refused tool call, in characters. Longer than
+/// [`ERROR_BODY_MAX_CHARS`] because it is the answer to the call: the model
+/// reads it to decide what to do next.
+const REFUSAL_BODY_MAX_CHARS: usize = 2_000;
+
+/// How many characters of a session id are shown (root SPEC R-LOG.11).
+const SESSION_LABEL_CHARS: usize = 8;
+
+/// A session as a log line or a `Debug` print names it: the start of its id,
+/// which cannot be used to speak for the session (root SPEC R-LOG.11).
+fn session_label(session_id: &str) -> &str {
+    let end = session_id
+        .char_indices()
+        .nth(SESSION_LABEL_CHARS)
+        .map_or(session_id.len(), |(at, _)| at);
+    &session_id[..end]
+}
+
+/// The body of a refused tool call, on one line, redacted and clipped (root SPEC
+/// R-LOG.10). It becomes a tool result, so it is sent to the model, shown in the
+/// conversation and kept in the session file.
+async fn refusal_body(resp: reqwest::Response) -> String {
+    let body = resp.text().await.unwrap_or_default();
+    safe_log_text(&body, REFUSAL_BODY_MAX_CHARS)
+}
+
 async fn classify_tool_call_response(
     resp: reqwest::Response,
     tool: &str,
 ) -> Result<ToolCallOutcome> {
     let status = resp.status();
     if status == reqwest::StatusCode::CONFLICT {
-        let body = resp.text().await.unwrap_or_default();
+        let body = refusal_body(resp).await;
         return Ok(ToolCallOutcome::SandboxInitializing { body });
     }
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = refusal_body(resp).await;
         return Ok(ToolCallOutcome::HttpError { status, body });
     }
     let value = resp
@@ -543,7 +572,7 @@ async fn await_sandbox_lock(
         Ok(Ok(()))
     ) {
         warn!(
-            session_id = %session_id,
+            session = %session_label(session_id),
             "MCP sandbox lock not confirmed within timeout; proceeding (tools/call will retry on 409)"
         );
     }
@@ -552,8 +581,8 @@ async fn await_sandbox_lock(
 async fn missing_session_id_error(service: &str, resp: reqwest::Response) -> anyhow::Error {
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
-    let snippet: String = body.chars().take(500).collect();
-    let body_note = if snippet.trim().is_empty() {
+    let snippet = safe_log_text(&body, ERROR_BODY_MAX_CHARS);
+    let body_note = if snippet.is_empty() {
         "<empty body>".to_string()
     } else {
         snippet
@@ -739,7 +768,7 @@ async fn run_sse_listener(
         )
         .await;
     }
-    debug!(session_id = %session_id, "MCP SSE stream closed");
+    debug!(session = %session_label(&session_id), "MCP SSE stream closed");
     Ok(())
 }
 

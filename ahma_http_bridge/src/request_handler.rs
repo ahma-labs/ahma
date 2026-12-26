@@ -1,7 +1,7 @@
 use crate::bridge::{MCP_SESSION_ID_HEADER, session_id_from_headers};
 use crate::error::BridgeError;
 use crate::inbound::{Inbound, MissingRequestId};
-use crate::session::{McpRoot, SessionManager};
+use crate::session::{McpRoot, SessionLabel, SessionManager};
 use ahma_common::mcp_methods::{
     INITIALIZE_METHOD, INITIALIZED_METHOD, ROOTS_LIST_CHANGED_METHOD, ROOTS_LIST_METHOD,
     RpcErrorCode, SAMPLING_CREATE_MESSAGE_METHOD, SERVER_DISCOVER_METHOD, SERVER_INSTRUCTIONS,
@@ -230,7 +230,7 @@ async fn refuse_missing_request_id(
         }
     };
     warn!(
-        session_id = session_id.unwrap_or(""),
+        session = %SessionLabel(session_id.unwrap_or("")),
         method = method.unwrap_or(""),
         reason = missing.reason(),
         "Refused a request without a usable id from MCP client {}: MCP requires a string or \
@@ -504,7 +504,7 @@ pub async fn handle_session_isolated_request_sse(
 ///
 /// Routing, session validation, gating and dispatch are identical for both
 /// transports; `mode` only selects how the final response is encoded.
-#[tracing::instrument(skip_all, fields(method, session_id, mode = ?mode))]
+#[tracing::instrument(skip_all, fields(method, session, mode = ?mode))]
 async fn handle_post_request(
     session_manager: Arc<SessionManager>,
     headers: HeaderMap,
@@ -517,9 +517,19 @@ async fn handle_post_request(
     let inbound = Inbound::classify(&payload);
     let method = inbound.method();
 
+    // The span and the log name the session by its label, never by the id
+    // (root SPEC R-LOG.11). A span's fields are printed on every line logged
+    // inside it, and are exported with it when OpenTelemetry is on.
+    let session_label = session_id.as_deref().map(SessionLabel);
     tracing::Span::current().record("method", method.unwrap_or(""));
-    tracing::Span::current().record("session_id", session_id.as_deref().unwrap_or(""));
-    debug!(method = ?method, session_id = ?session_id, kind = inbound.kind(), "Incoming MCP request");
+    tracing::Span::current().record(
+        "session",
+        session_label
+            .map(|label| label.to_string())
+            .unwrap_or_default()
+            .as_str(),
+    );
+    debug!(method = ?method, session = ?session_label, kind = inbound.kind(), "Incoming MCP request");
 
     if let Some(refusal) =
         refuse_missing_request_id(&session_manager, session_id.as_deref(), inbound, &payload).await
@@ -621,7 +631,7 @@ async fn handle_initialize_error(
     request_id: Value,
     error: crate::error::BridgeError,
 ) -> Response {
-    error!(session_id = %session_id, "Failed to send initialize request: {}", error);
+    error!(session = %SessionLabel(session_id), "Failed to send initialize request: {}", error);
     let _ = session_manager
         .terminate_session(
             session_id,
@@ -683,7 +693,7 @@ async fn maybe_fail_sandbox_for_rootless_client(
         return;
     }
     warn!(
-        session_id = %session_id,
+        session = %SessionLabel(session_id),
         "Client declared no roots capability and no fallback scope is configured; \
          failing the sandbox up front instead of waiting out the roots handshake"
     );
@@ -701,7 +711,7 @@ async fn maybe_fail_sandbox_for_rootless_client(
 ///
 /// Shared by both transports (SPEC RB.1); `mode` only selects the encoding of
 /// the successful response.
-#[tracing::instrument(skip_all, fields(session_id))]
+#[tracing::instrument(skip_all, fields(session))]
 async fn handle_initialize(
     session_manager: &Arc<SessionManager>,
     payload: &Value,
@@ -724,7 +734,7 @@ async fn handle_initialize(
     register_session_details(session_manager, &new_session_id, payload).await;
     maybe_fail_sandbox_for_rootless_client(session_manager, &new_session_id, payload).await;
 
-    info!(session_id = %new_session_id, "Session created, forwarding initialize request");
+    info!(session = %SessionLabel(&new_session_id), "Session created, forwarding initialize request");
     match session_manager
         .send_request(
             &new_session_id,
@@ -815,14 +825,14 @@ fn check_session_exists(
     if !session_manager.session_exists(session_id) {
         if let Some(info) = session_manager.terminated_session_info(session_id) {
             warn!(
-                session_id = %session_id,
+                session = %SessionLabel(session_id),
                 reason = ?info.reason,
                 elapsed_secs = info.terminated_at.elapsed().as_secs(),
                 "Request for terminated session"
             );
             Some(session_terminated_response(session_id, info, request_id))
         } else {
-            warn!(session_id = %session_id, "Request for non-existent session");
+            warn!(session = %SessionLabel(session_id), "Request for non-existent session");
             Some(session_not_found_response(request_id))
         }
     } else {
@@ -847,7 +857,7 @@ async fn handle_roots_changed_request(
         // Sandbox still AwaitingRoots: proceed with the normal handshake (forward).
         Ok(false) => None,
         Err(e) => {
-            error!(session_id = %session_id, "Roots change handling failed: {}", e);
+            error!(session = %SessionLabel(session_id), "Roots change handling failed: {}", e);
             Some(session_not_found_response(request_id))
         }
     }
@@ -864,7 +874,7 @@ async fn handle_existing_session_request(
 ) -> Response {
     let is_initialized_notification = inbound.method() == Some(INITIALIZED_METHOD);
     if is_initialized_notification {
-        debug!(session_id = %session_id, "Received notifications/initialized");
+        debug!(session = %SessionLabel(session_id), "Received notifications/initialized");
     }
 
     // Any request the real client sends on this session is proof of life for
@@ -934,7 +944,7 @@ fn build_handshake_timeout_response(
         mcp_initialized,
         session_manager.requires_client_roots(),
     );
-    error!(session_id = %session_id, "Handshake timeout: SSE={}, initialized={}", sse_connected, mcp_initialized);
+    error!(session = %SessionLabel(session_id), "Handshake timeout: SSE={}, initialized={}", sse_connected, mcp_initialized);
     with_session_header(
         error_response_with_status(
             StatusCode::GATEWAY_TIMEOUT,
@@ -1022,7 +1032,7 @@ fn check_sandbox_lock(
 
     let (sse_connected, mcp_initialized) =
         (session.is_sse_connected(), session.is_mcp_initialized());
-    debug!(session_id = %session_id, sse_connected, mcp_initialized, sandbox_locked = false, "tools/call blocked - sandbox not yet locked");
+    debug!(session = %SessionLabel(session_id), sse_connected, mcp_initialized, sandbox_locked = false, "tools/call blocked - sandbox not yet locked");
 
     if let Some(elapsed_secs) = session.is_handshake_timed_out() {
         return Some(build_handshake_timeout_response(
@@ -1078,7 +1088,7 @@ async fn wait_for_initialization(
     request_id: Value,
 ) -> Option<Response> {
     debug!(
-        session_id = %session_id,
+        session = %SessionLabel(session_id),
         method = ?method,
         "Waiting for MCP initialization before forwarding request"
     );
@@ -1087,7 +1097,7 @@ async fn wait_for_initialization(
     let wait_result = tokio::time::timeout(init_timeout, session.wait_for_mcp_initialized()).await;
 
     debug!(
-        session_id = %session_id,
+        session = %SessionLabel(session_id),
         method = ?method,
         "Wait for MCP initialization result: {:?}",
         wait_result
@@ -1095,7 +1105,7 @@ async fn wait_for_initialization(
 
     if wait_result.is_err() {
         warn!(
-            session_id = %session_id,
+            session = %SessionLabel(session_id),
             method = ?method,
             "Timeout waiting for MCP initialization"
         );
@@ -1110,7 +1120,7 @@ async fn wait_for_initialization(
         ));
     }
     debug!(
-        session_id = %session_id,
+        session = %SessionLabel(session_id),
         method = ?method,
         "MCP initialized, proceeding with request"
     );
@@ -1139,7 +1149,7 @@ async fn handle_client_response(
     };
 
     debug!(
-        session_id = %session_id,
+        session = %SessionLabel(session_id),
         response_id = %id,
         has_result = result.is_some(),
         "Received client response (SSE callback), forwarding to subprocess"
@@ -1153,7 +1163,7 @@ async fn handle_client_response(
     // Always forward response to subprocess
     if let Err(e) = session_manager.send_message(session_id, payload).await {
         error!(
-            session_id = %session_id,
+            session = %SessionLabel(session_id),
             "Failed to forward client response: {}", e
         );
         return error_response(
@@ -1228,16 +1238,16 @@ fn collect_valid_mcp_roots(session_id: &str, roots: &[Value]) -> Vec<McpRoot> {
             let parsed = serde_json::from_value::<McpRoot>(root.clone());
             match &parsed {
                 Ok(parsed_root) => {
-                    info!(session_id = %session_id, "Successfully parsed root: {:?}", parsed_root)
+                    info!(session = %SessionLabel(session_id), "Successfully parsed root: {:?}", parsed_root)
                 }
-                Err(e) => warn!(session_id = %session_id, "Failed to parse root {:?}: {}", root, e),
+                Err(e) => warn!(session = %SessionLabel(session_id), "Failed to parse root {:?}: {}", root, e),
             }
             parsed.ok()
         })
         .collect();
 
     info!(
-        session_id = %session_id,
+        session = %SessionLabel(session_id),
         "Extracted {} valid McpRoot instances from {} raw roots",
         mcp_roots.len(),
         roots.len()
@@ -1248,7 +1258,7 @@ fn collect_valid_mcp_roots(session_id: &str, roots: &[Value]) -> Vec<McpRoot> {
 
 fn parse_roots_list_result(session_id: &str, result: &Value) -> Vec<McpRoot> {
     let Some(roots) = result.get("roots").and_then(|r| r.as_array()) else {
-        warn!(session_id = %session_id, "roots/list response missing 'roots' array or it is invalid: {:?}", result);
+        warn!(session = %SessionLabel(session_id), "roots/list response missing 'roots' array or it is invalid: {:?}", result);
         return vec![];
     };
 
@@ -1279,7 +1289,7 @@ async fn try_lock_sandbox_from_roots(
     if !should_lock_sandbox(&mcp_roots) {
         if session_manager.on_empty_roots() == crate::session::EmptyRoots::AwaitWorker {
             debug!(
-                session_id = %session_id,
+                session = %SessionLabel(session_id),
                 "Roots list is empty; the worker resolves it from the container root and \
                  reports sandbox/configured itself"
             );
@@ -1287,7 +1297,7 @@ async fn try_lock_sandbox_from_roots(
         }
         if session_manager.requires_client_roots() {
             warn!(
-                session_id = %session_id,
+                session = %SessionLabel(session_id),
                 "Client returned an empty roots list and no fallback sandbox scope is \
                  configured; failing the session rather than leaving it unlocked"
             );
@@ -1303,14 +1313,14 @@ async fn try_lock_sandbox_from_roots(
         }
 
         debug!(
-            session_id = %session_id,
+            session = %SessionLabel(session_id),
             "Roots list is empty (client has no workspace folder open); using the configured \
              fallback sandbox scope"
         );
     }
 
     info!(
-        session_id = %session_id,
+        session = %SessionLabel(session_id),
         roots = ?mcp_roots,
         "Locking sandbox from roots/list response"
     );
@@ -1318,14 +1328,14 @@ async fn try_lock_sandbox_from_roots(
     match session_manager.lock_sandbox(session_id, &mcp_roots).await {
         Ok(true) => {
             info!(
-                session_id = %session_id,
+                session = %SessionLabel(session_id),
                 "Sandbox locked from first roots/list response"
             );
         }
         Ok(false) => {}
         Err(e) => {
             warn!(
-                session_id = %session_id,
+                session = %SessionLabel(session_id),
                 "Failed to record sandbox scopes: {}", e
             );
         }
@@ -1364,7 +1374,7 @@ async fn mark_session_initialized(
             }
             Err(e) => {
                 warn!(
-                    session_id = %session_id,
+                    session = %SessionLabel(session_id),
                     "Failed to mark MCP initialized: {}", e
                 );
             }
@@ -1432,7 +1442,7 @@ async fn forward_request(
         // The client's fault, not the bridge's: an invalid request (SPEC R8.3.7).
         // The earlier request with this id is untouched and still in flight.
         Err(e @ BridgeError::DuplicateRequestId { .. }) => {
-            warn!(session_id = %session_id, "Rejected request: {}", e);
+            warn!(session = %SessionLabel(session_id), "Rejected request: {}", e);
             return with_session_header(
                 error_response_with_status(
                     StatusCode::BAD_REQUEST,
@@ -1444,7 +1454,7 @@ async fn forward_request(
             );
         }
         Err(e) => {
-            error!(session_id = %session_id, "Failed to send request: {}", e);
+            error!(session = %SessionLabel(session_id), "Failed to send request: {}", e);
             return error_response(
                 id.clone(),
                 RpcErrorCode::Internal,
@@ -1546,7 +1556,7 @@ async fn settle_forwarded(
         // transport/protocol failure still gets a fatal -32603 / HTTP 500 below.
         Err(BridgeError::Timeout) => {
             warn!(
-                session_id = %session_id,
+                session = %SessionLabel(session_id),
                 "Forwarded request timed out; operation still running — returning \
                  recoverable timeout (session preserved)"
             );
@@ -1556,7 +1566,7 @@ async fn settle_forwarded(
             )
         }
         Err(e) => {
-            error!(session_id = %session_id, "Failed to send request: {}", e);
+            error!(session = %SessionLabel(session_id), "Failed to send request: {}", e);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json_rpc_error_value(
@@ -1702,7 +1712,7 @@ fn record_and_describe_lag(session: &crate::session::Session, n: u64) -> String 
     session.record_lagged_events(n);
     let total = session.total_lagged_events();
     warn!(
-        session_id = %session.id,
+        session = %SessionLabel(&session.id),
         lagged_count = n,
         total_lagged = total,
         "SSE receiver lagged — {} event(s) dropped (total: {})",
@@ -1734,7 +1744,7 @@ pub(crate) fn broadcast_sse_event_stream(
         async move {
             match result {
                 Ok((id, msg)) => {
-                    debug!(session_id = %session.id, event_id = id, "{log_context}: {msg}");
+                    debug!(session = %SessionLabel(&session.id), event_id = id, "{log_context}: {msg}");
                     Some(Ok::<_, Infallible>(sse_event(id, msg)))
                 }
                 Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => Some(
@@ -1781,7 +1791,7 @@ fn build_interleaved_sse_stream(
     }
 
     let broadcast_event = |session: &crate::session::Session, id: u64, msg: String| {
-        debug!(session_id = %session.id, event_id = id, "POST SSE notification: {msg}");
+        debug!(session = %SessionLabel(&session.id), event_id = id, "POST SSE notification: {msg}");
         sse_event(id, msg)
     };
 
@@ -1953,7 +1963,7 @@ async fn forward_notification(
             with_session_header(StatusCode::ACCEPTED.into_response(), session_id)
         }
         Err(e) => {
-            error!(session_id = %session_id, "Failed to forward notification: {}", e);
+            error!(session = %SessionLabel(session_id), "Failed to forward notification: {}", e);
             // A notification has no id by definition; `payload_id` yields JSON
             // `null`, which is still emitted so the field is never absent.
             error_response(

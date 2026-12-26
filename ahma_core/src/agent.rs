@@ -522,6 +522,10 @@ fn build_sampling_client(mcp: &McpChatConfig) -> Result<(HttpClient, String), St
     Ok((client, url))
 }
 
+/// Longest part of the body of a refused sampling request kept in the error, in
+/// characters (root SPEC R-LOG.10).
+const SAMPLING_ERROR_BODY_MAX_CHARS: usize = 300;
+
 async fn call_mcp_sampling_routed(
     mcp: &McpChatConfig,
     target_label: &str,
@@ -571,6 +575,10 @@ async fn call_mcp_sampling_routed(
     let status = resp.status();
     if let Some(failure) = classify_status(status) {
         let body_text = resp.text().await.unwrap_or_default();
+        // One line, redacted and clipped (root SPEC R-LOG.10): this text is shown
+        // in the conversation and kept in the session file.
+        let body_text =
+            ahma_mcp::log_monitor::safe_log_text(&body_text, SAMPLING_ERROR_BODY_MAX_CHARS);
         return Err(hub_error(ServiceError::new(
             HUB_SERVICE,
             failure,
@@ -4513,6 +4521,33 @@ mod tests {
             "text items concatenated, non-text skipped"
         );
         assert!(resp.tool_calls.is_empty());
+    }
+
+    /// SPEC R-LOG.10: the hub forwards this request to another client, and
+    /// what comes back with an error is shown in the conversation and kept in
+    /// the session file. No assertion prints the text.
+    #[tokio::test]
+    async fn a_refused_sampling_request_keeps_no_secret_from_the_body() {
+        let answer = || async {
+            let body = format!(
+                "refused\nAuthorization: Bearer CANARYvalue0123456789\n{}",
+                "x".repeat(5_000)
+            );
+            (axum::http::StatusCode::BAD_REQUEST, body)
+        };
+        let router = axum::Router::new().route("/mcp", axum::routing::post(answer));
+        let cfg = cfg_session(&serve_router(router).await);
+        let err = call_mcp_sampling_routed(&cfg, "label", &[], None)
+            .await
+            .expect_err("a refused request is an error");
+        let text = err.to_string();
+        assert!(text.contains("refused"), "the start of the body is gone");
+        assert!(!text.contains("CANARY"), "the credential is still there");
+        assert!(
+            !text.contains("refused\n"),
+            "the body's own line break is kept"
+        );
+        assert!(text.chars().count() < 1_000, "the body was not cut");
     }
 
     #[tokio::test]

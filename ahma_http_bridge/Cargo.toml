@@ -11,6 +11,10 @@ version.workspace = true
 [dependencies]
 parking_lot.workspace = true
 ahma_common = { path = "../ahma_common" }
+# `safe_log_text`: a worker line that is not a frame is redacted and clipped
+# before it is logged (root SPEC R-LOG.10). The crate depends on no workspace
+# crate, so this adds no cycle.
+ahma_log_monitor = { path = "../ahma_log_monitor" }
 anyhow.workspace = true
 axum = { version = "0.8", features = ["http2", "tokio"] }
 bytes = "1.12"

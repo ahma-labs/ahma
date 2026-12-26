@@ -18,6 +18,11 @@ the proxy on macOS, Landlock restricts outbound TCP to the proxy port on Linux
 allows it, `ahma network allow <host>`, so a tool that prints the proxy's answer,
 or `curl -v`, says why it failed.
 
+Each refusal is also logged at `warn`. For a plain-HTTP request the log line names the
+method, the host and the path. It leaves out the query, which is where a signed URL or a
+`?token=` keeps its secret, and any credentials written before the host, and says that
+it did (SPEC R-LOG.10).
+
 With an empty `[network] allow`, restricted mode used to break the first `cargo build`,
 because cargo needs `index.crates.io`, `static.crates.io`, `crates.io` and `github.com`.
 Profiles now supply those hosts, so a narrow, deliberate allowlist works out of the box.

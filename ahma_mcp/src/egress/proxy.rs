@@ -33,6 +33,7 @@ use tracing::{debug, info, warn};
 
 use super::allowlist::EgressAllowlist;
 use super::net_prompt::{NetApprovalForm, parse_answer, prompt_message};
+use crate::log_monitor::safe_log_text;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // EgressProxyConfig
@@ -501,6 +502,84 @@ async fn handle_connect(
     Ok(())
 }
 
+/// Longest part of a request's method and target written to the log, in
+/// characters (SPEC R-LOG.10).
+const REQUEST_LINE_LOG_MAX_CHARS: usize = 200;
+
+/// Longest host name written to the log beside a request line, in characters
+/// (SPEC R-LOG.10). A DNS name is at most 253 characters, so a real one is
+/// never cut.
+const HOST_LOG_MAX_CHARS: usize = 253;
+
+/// Longest reason for a refusal written to the log, in characters (SPEC
+/// R-LOG.10). A reason quotes the host.
+const REFUSAL_REASON_LOG_MAX_CHARS: usize = 400;
+
+/// `target` without the `user:password@` a URL can carry before its host, and
+/// whether there was one.
+fn without_userinfo(target: &str) -> (String, bool) {
+    let Some((scheme, rest)) = target.split_once("://") else {
+        return (target.to_string(), false);
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    match authority.rsplit_once('@') {
+        Some((_, host)) => (format!("{scheme}://{host}{path}"), true),
+        None => (target.to_string(), false),
+    }
+}
+
+/// A plain-HTTP request line as the log may hold it (SPEC R-LOG.10): the
+/// method and the target, without the target's query and without the
+/// credentials a URL can carry before `@`.
+///
+/// The line is text a sandboxed command sent. A query is where a signed URL
+/// or a `?token=` keeps its secret, and no rule can tell such a value from an
+/// ordinary one, so the query is left out whole and the text says how long it
+/// was. What is left is redacted and clipped like any text ahma did not write.
+fn request_line_for_log(first_line: &str) -> String {
+    let mut words = first_line.split_whitespace();
+    let method = words.next().unwrap_or("");
+    let target = words.next().unwrap_or("");
+    let (target, query) = match target.split_once(['?', '#']) {
+        Some((target, query)) => (target, Some(query)),
+        None => (target, None),
+    };
+    let (target, had_credentials) = without_userinfo(target);
+    let shown = safe_log_text(&format!("{method} {target}"), REQUEST_LINE_LOG_MAX_CHARS);
+    let credentials = if had_credentials {
+        " [credentials not shown]"
+    } else {
+        ""
+    };
+    let query = query
+        .map(|query| format!(" [query of {} characters not shown]", query.chars().count()))
+        .unwrap_or_default();
+    format!("{shown}{credentials}{query}")
+}
+
+/// The log line for a plain-HTTP request the proxy refused (SPEC R-LOG.10).
+/// `host` is `None` when the request had no `Host` header. `reason` is why a
+/// host on the allow list was refused all the same.
+///
+/// The three refusals logged the request line as it was sent, query and all.
+fn blocked_http_log_text(first_line: &str, host: Option<&str>, reason: Option<&str>) -> String {
+    let request = request_line_for_log(first_line);
+    let Some(host) = host else {
+        return format!("Egress proxy blocked HTTP {request} (missing Host header)");
+    };
+    let host = safe_log_text(host, HOST_LOG_MAX_CHARS);
+    match reason {
+        None => format!("Egress proxy blocked HTTP {request} (host={host})"),
+        Some(reason) => format!(
+            "Egress proxy blocked HTTP {request} (host={host}): {}",
+            safe_log_text(reason, REFUSAL_REASON_LOG_MAX_CHARS)
+        ),
+    }
+}
+
 /// Handle plain HTTP forwarding.
 async fn handle_plain_http(
     mut client: TcpStream,
@@ -519,7 +598,7 @@ async fn handle_plain_http(
         .unwrap_or_default();
 
     if host_header.is_empty() {
-        warn!("Egress proxy blocked HTTP {first_line} (missing Host header)");
+        warn!("{}", blocked_http_log_text(first_line, None, None));
         client
             .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
             .await?;
@@ -537,7 +616,10 @@ async fn handle_plain_http(
 
     let target = format!("{host}:{port}");
     if !resolve_egress_approval(&host, &target, &allowlist, &net_approval).await {
-        warn!("Egress proxy blocked HTTP {first_line} (host={host})");
+        warn!(
+            "{}",
+            blocked_http_log_text(first_line, Some(host.as_str()), None)
+        );
         client
             .write_all(&refusal("403 Forbidden", &host, None))
             .await?;
@@ -549,7 +631,10 @@ async fn handle_plain_http(
     let addrs = match vetted_addrs(&host, port, block_private).await {
         Ok(a) => a,
         Err(reason) => {
-            warn!("Egress proxy blocked HTTP {first_line} (host={host}): {reason}");
+            warn!(
+                "{}",
+                blocked_http_log_text(first_line, Some(host.as_str()), Some(reason.as_str()))
+            );
             client
                 .write_all(&refusal("403 Forbidden", &host, Some(&reason.to_string())))
                 .await?;
@@ -557,7 +642,11 @@ async fn handle_plain_http(
         }
     };
 
-    debug!("Egress proxy: HTTP {first_line} allowed (host={host}, port={port})");
+    debug!(
+        "Egress proxy: HTTP {} allowed (host={}, port={port})",
+        request_line_for_log(first_line),
+        safe_log_text(&host, HOST_LOG_MAX_CHARS)
+    );
 
     // Connect to a vetted resolved address on the specified port.
     let mut upstream = TcpStream::connect(addrs.as_slice())
@@ -1119,5 +1208,118 @@ mod tests {
                 "got: {resp_str:?}"
             );
         }
+    }
+
+    // ── What a refused plain-HTTP request leaves in the log (SPEC R-LOG.10) ──
+
+    /// A made-up value, long enough for the bearer rule.
+    const CANARY: &str = "CANARYvalue0123456789";
+
+    /// The three refusals name the method, the host and the path, and say that
+    /// a query was left out and how long it was.
+    #[test]
+    fn a_blocked_request_is_logged_without_its_query() {
+        let query = format!("token={CANARY}&page=2");
+        let line = format!("GET http://example.test/v1/items?{query} HTTP/1.1");
+        let request = format!(
+            "GET http://example.test/v1/items [query of {} characters not shown]",
+            query.len()
+        );
+
+        let no_host = blocked_http_log_text(&line, None, None);
+        let blocked = blocked_http_log_text(&line, Some("example.test"), None);
+        let rebound = blocked_http_log_text(
+            &line,
+            Some("example.test"),
+            Some("'example.test' resolved to no addresses"),
+        );
+        for text in [&no_host, &blocked, &rebound] {
+            assert!(!text.contains("CANARY"), "the query's value was logged");
+            assert!(!text.contains("page=2"), "part of the query was logged");
+        }
+        assert!(
+            no_host == format!("Egress proxy blocked HTTP {request} (missing Host header)"),
+            "the line for a request with no Host header changed"
+        );
+        assert!(
+            blocked == format!("Egress proxy blocked HTTP {request} (host=example.test)"),
+            "the line for a host that is not allowed changed"
+        );
+        assert!(
+            rebound
+                == format!(
+                    "Egress proxy blocked HTTP {request} (host=example.test): \
+                     'example.test' resolved to no addresses"
+                ),
+            "the line for an allowed host that was refused changed"
+        );
+    }
+
+    /// Credentials before the host are left out, with or without a password,
+    /// and the text says so. An origin-form target loses its query the same way.
+    #[test]
+    fn a_blocked_request_line_is_logged_without_credentials() {
+        let with_password =
+            request_line_for_log(&format!("GET http://user:{CANARY}@example.test/a HTTP/1.1"));
+        let user_only =
+            request_line_for_log(&format!("GET http://{CANARY}@example.test/a HTTP/1.1"));
+        for text in [&with_password, &user_only] {
+            assert!(
+                *text == "GET http://example.test/a [credentials not shown]",
+                "the credentials were logged, or the line does not say they were left out"
+            );
+        }
+
+        let sig = format!("sig={CANARY}");
+        let origin_form = request_line_for_log(&format!("POST /upload?{sig} HTTP/1.1"));
+        assert!(
+            origin_form == format!("POST /upload [query of {} characters not shown]", sig.len()),
+            "an origin-form target kept its query"
+        );
+
+        // A request line with no query and no credentials is shown as it was
+        // sent, without the protocol version.
+        assert_eq!(
+            request_line_for_log("GET http://example.test/a/b HTTP/1.1"),
+            "GET http://example.test/a/b"
+        );
+    }
+
+    /// The method and target are clipped, a secret a rule knows is redacted in
+    /// a path, and a line that is not a request line does not panic.
+    #[test]
+    fn a_blocked_request_line_is_bounded_and_redacted() {
+        let long = format!("GET http://example.test/{} HTTP/1.1", "p".repeat(5_000));
+        let text = request_line_for_log(&long);
+        assert!(
+            text.ends_with(" more characters not shown]"),
+            "the cut is not noted"
+        );
+        assert!(
+            text.chars().count() < 260,
+            "the request line is not bounded"
+        );
+
+        let in_path = request_line_for_log(&format!(
+            "GET http://example.test/reset/token={CANARY}/confirm HTTP/1.1"
+        ));
+        assert!(
+            !in_path.contains("CANARY"),
+            "a token outside the query was logged"
+        );
+        assert!(
+            in_path.starts_with("GET http://example.test/reset/"),
+            "the path before the token is not shown"
+        );
+
+        let long_host = "h".repeat(5_000);
+        let long_host = blocked_http_log_text("GET / HTTP/1.1", Some(long_host.as_str()), None);
+        assert!(
+            long_host.chars().count() < 400,
+            "the host beside the request line is not bounded"
+        );
+
+        assert_eq!(request_line_for_log(""), "");
+        assert_eq!(request_line_for_log("GET"), "GET");
     }
 }

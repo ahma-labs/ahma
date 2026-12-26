@@ -5,7 +5,8 @@
 * **Depends on**: no workspace crate
 * **Used by**: `ahma_mcp` (the `monitor_level` option of `run_terminal_command` and MTDF tools;
   redaction on every streamed line), re-exported as `ahma_mcp::log_monitor`; `ahma_llm_monitor`
-  (redaction of a provider's error text, root SPEC R-LOG.5)
+  (redaction of a provider's error text, root SPEC R-LOG.5); `ahma_http_bridge` and
+  `ahma_http_mcp_client` (`safe_log_text`, root SPEC R-LOG.10)
 
 ## 1. User Story / Problem Statement
 
@@ -21,6 +22,11 @@ with enough context to act, without reading the whole stream myself.*
 - `redact_sensitive_line` / `redact_sensitive_text` remove authorization headers, tokens and
   similar secrets. Every streamed output line passes through them before it is stored,
   spilled or sent anywhere.
+- `safe_log_text(raw, max_chars)` makes text ahma did not write safe for one log line
+  (root SPEC R-LOG.10): control characters and line breaks become spaces, the line is
+  redacted, then it is clipped to `max_chars` characters with a note of how many were
+  cut. It redacts before it clips, so a secret cut in two by the limit leaves nothing
+  behind.
 - **A secret is removed in every shape it arrives in, not only as `KEY=value`.** The same
   function redacts command output and the execution audit log's argument summary, which is
   serialised JSON, so the rules cover:

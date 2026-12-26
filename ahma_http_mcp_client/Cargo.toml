@@ -11,6 +11,10 @@ version.workspace = true
 [dependencies]
 parking_lot.workspace = true
 ahma_common = { path = "../ahma_common" }
+# `safe_log_text`: a remote server's error body is redacted and clipped before
+# it is logged or put in an error (root SPEC R-LOG.10). The crate depends on
+# no workspace crate, so this adds no cycle.
+ahma_log_monitor = { path = "../ahma_log_monitor" }
 anyhow.workspace = true
 async-stream = "0.3"
 async-trait.workspace = true

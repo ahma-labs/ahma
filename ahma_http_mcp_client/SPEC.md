@@ -2,7 +2,7 @@
 
 * **Status**: Approved
 * **License**: MIT OR Apache-2.0
-* **Depends on**: `ahma_common`
+* **Depends on**: `ahma_common`, `ahma_log_monitor`
 * **Used by**: `ahma_mcp` (stdio proxy, `ahma tool list --http`, external HTTP MCP tools),
   `ahma_core` (chat agent), `ahma_tui` (live view)
 
@@ -43,6 +43,16 @@ subtly wrong on its own.*
 - `client::HttpMcpTransport`: an `rmcp` `Transport` over HTTP POST + SSE for external MCP
   servers, with optional OAuth 2.0 authorization-code + PKCE. The callback listens on
   `127.0.0.1` only.
+- The sign-in URL holds the flow's `state` and PKCE challenge, so it is never logged
+  whole: the log names the authorization endpoint without its query, and the whole URL
+  is written once to standard error for the person to open if the browser does not
+  open by itself (root SPEC R-LOG.10).
+- A response that is not a success becomes an error whose text is the status and the
+  first 300 characters of the body, on one line and redacted; the same text is logged.
+  A body that is not JSON-RPC is logged as its first 100 characters, redacted (root
+  SPEC R-LOG.10). The session client does the same with the body of a failed `initialize` or
+  `tools/list`, and keeps up to 2,000 characters of a refused `tools/call`, which the model
+  reads.
 - Tokens persist in `~/.ahma/mcp_http_token.json` (file `0600`, directory `0700` on Unix),
   outside every sandbox scope. `AHMA_HTTP_CLIENT_TOKEN_PATH` is ignored with a warning
   (R-CFG1.2).

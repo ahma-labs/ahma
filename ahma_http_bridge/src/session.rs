@@ -537,16 +537,16 @@ impl Session {
         self.handshake_state.transition(|state| match *state {
             HandshakeState::AwaitingBoth => {
                 *state = partial_to;
-                info!(session_id = %self.id, from = ?HandshakeState::AwaitingBoth, to = ?partial_to, "{event}");
+                info!(session = %SessionLabel(&self.id), from = ?HandshakeState::AwaitingBoth, to = ?partial_to, "{event}");
                 HandshakeAction::None
             }
             s if s == completing_from => {
                 *state = HandshakeState::RootsRequested;
-                info!(session_id = %self.id, from = ?completing_from, to = ?HandshakeState::RootsRequested, "{event} (completing handshake)");
+                info!(session = %SessionLabel(&self.id), from = ?completing_from, to = ?HandshakeState::RootsRequested, "{event} (completing handshake)");
                 HandshakeAction::SendRootsListChanged
             }
             other => {
-                debug!(session_id = %self.id, state = ?other, "{event} but already handled/advanced");
+                debug!(session = %SessionLabel(&self.id), state = ?other, "{event} but already handled/advanced");
                 HandshakeAction::None
             }
         })
@@ -602,7 +602,7 @@ impl Session {
     /// proxy sends `roots/list_changed` itself once it has them.
     async fn send_roots_list_changed(&self) -> Result<()> {
         if self.defers_roots() {
-            info!(session_id = %self.id, "Handshake complete; roots deferred to the client's first tool call");
+            info!(session = %SessionLabel(&self.id), "Handshake complete; roots deferred to the client's first tool call");
             return Ok(());
         }
         let notification = serde_json::json!({
@@ -612,7 +612,7 @@ impl Session {
         self.send_to_subprocess(&notification, "Failed to send roots/list_changed")
             .await?;
         let sse_receivers = self.broadcast_tx.receiver_count();
-        info!(session_id = %self.id, sse_receivers = sse_receivers, "Sent roots/list_changed to subprocess; waiting for roots/list response via broadcast");
+        info!(session = %SessionLabel(&self.id), sse_receivers = sse_receivers, "Sent roots/list_changed to subprocess; waiting for roots/list response via broadcast");
         Ok(())
     }
 
@@ -920,7 +920,7 @@ fn fail_pending_requests(
         return;
     }
     warn!(
-        session_id = %session_id,
+        session = %SessionLabel(session_id),
         pending_count = ids.len(),
         "Session terminated with requests in flight — answering each with an error"
     );
@@ -1035,12 +1035,12 @@ fn handle_sandbox_configured(session: &Arc<Session>, value: &Value) {
         .transition_to_active_with_scopes(scopes)
     {
         warn!(
-            session_id = %session.id,
+            session = %SessionLabel(&session.id),
             error = %e,
             "Failed to transition sandbox state to Active (received notifications/sandbox/configured)"
         );
     } else {
-        info!(session_id = %session.id, "Observed notifications/sandbox/configured from subprocess - Sandbox is now ACTIVE");
+        info!(session = %SessionLabel(&session.id), "Observed notifications/sandbox/configured from subprocess - Sandbox is now ACTIVE");
     }
 }
 
@@ -1055,13 +1055,13 @@ fn handle_sandbox_failed(session: &Arc<Session>, value: &Value) {
         .transition_to_failed(err_msg.clone())
     {
         warn!(
-            session_id = %session.id,
+            session = %SessionLabel(&session.id),
             error = %e,
             "Failed to transition sandbox state to Failed (received notifications/sandbox/failed)"
         );
     } else {
         warn!(
-            session_id = %session.id,
+            session = %SessionLabel(&session.id),
             error_msg = %err_msg,
             "Subprocess reported sandbox configuration failed"
         );
@@ -1080,10 +1080,10 @@ fn handle_sandbox_notification(session: &Arc<Session>, value: &Value) {
             handle_sandbox_failed(session, value);
         }
         Some(method_str) => {
-            debug!(session_id = %session.id, method = %method_str, "Subprocess sent a different notification");
+            debug!(session = %SessionLabel(&session.id), method = %method_str, "Subprocess sent a different notification");
         }
         None if value.get("method").is_some() => {
-            warn!(session_id = %session.id, "Subprocess sent a method that is not a string");
+            warn!(session = %SessionLabel(&session.id), "Subprocess sent a method that is not a string");
         }
         None => {}
     }
@@ -1120,19 +1120,50 @@ fn format_frame_for_echo(line: &str) -> String {
         .unwrap_or_else(|| line.to_string())
 }
 
-/// The session-id prefix used by the colored echoes.
+/// How many characters of a session id a log line shows (root SPEC R-LOG.11).
+const SESSION_LABEL_CHARS: usize = 8;
+
+/// A session as a log line names it: the first eight characters of its id
+/// (root SPEC R-LOG.11).
 ///
-/// Truncating with `&session_id[..8]` — which all three echoes did
-/// independently — panics on an id shorter than 8 bytes, and on any id whose
-/// eighth byte is not a char boundary. Session ids are UUIDs today, so neither
-/// happens; a test peer, a renamed session, or a future id format is all it
-/// would take. `char_indices` costs nothing here and cannot panic.
+/// The `Mcp-Session-Id` is what a request presents to speak for a session, and
+/// the log can be read by every sandboxed command and by the model. The log
+/// therefore never holds the id. Eight characters of a UUID tell the sessions
+/// in one log apart and leave 90 of its 122 random bits unsaid.
+///
+/// Every log macro in this crate that names a session formats this type, as
+/// the field `session = %SessionLabel(&id)`, and so does the text of an error
+/// that names one, because its callers log it. `Debug` prints what `Display`
+/// prints, so `?` cannot show more than `%` does.
+///
+/// Truncating with `&session_id[..8]`, as three echoes once did, panics on an
+/// id shorter than 8 bytes, and on any id whose eighth byte is not a char
+/// boundary. Session ids are UUIDs today, so neither happens; a test peer, a
+/// renamed session, or a future id format is all it would take.
+/// `char_indices` costs nothing here and cannot panic.
+#[derive(Clone, Copy)]
+pub(crate) struct SessionLabel<'a>(pub(crate) &'a str);
+
+impl std::fmt::Display for SessionLabel<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let end = self
+            .0
+            .char_indices()
+            .nth(SESSION_LABEL_CHARS)
+            .map_or(self.0.len(), |(i, _)| i);
+        f.write_str(&self.0[..end])
+    }
+}
+
+impl std::fmt::Debug for SessionLabel<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+/// The session tag used by the colored echoes: its label in brackets.
 fn short_id(session_id: &str) -> String {
-    let end = session_id
-        .char_indices()
-        .nth(8)
-        .map_or(session_id.len(), |(i, _)| i);
-    format!("[{}]", &session_id[..end])
+    format!("[{}]", SessionLabel(session_id))
 }
 
 /// Echo one frame: timestamp, session tag, direction label, body.
@@ -1187,15 +1218,15 @@ async fn write_frame_to_peer(
     msg: &str,
 ) -> std::io::Result<()> {
     if let Err(e) = stdin.write_all(msg.as_bytes()).await {
-        error!(session_id = %session_id, "Failed to write to stdin: {}", e);
+        error!(session = %SessionLabel(session_id), "Failed to write to stdin: {}", e);
         return Err(e);
     }
     if let Err(e) = stdin.write_all(b"\n").await {
-        error!(session_id = %session_id, "Failed to write newline to stdin: {}", e);
+        error!(session = %SessionLabel(session_id), "Failed to write newline to stdin: {}", e);
         return Err(e);
     }
     if let Err(e) = stdin.flush().await {
-        error!(session_id = %session_id, "Failed to flush stdin: {}", e);
+        error!(session = %SessionLabel(session_id), "Failed to flush stdin: {}", e);
         return Err(e);
     }
     Ok(())
@@ -1224,7 +1255,7 @@ fn answer_subprocess_ping(session: &Arc<Session>, id: Value) {
     let subscribers = session.broadcast_tx.receiver_count();
     if subscribers == 0 {
         warn!(
-            session_id = %session.id,
+            session = %SessionLabel(&session.id),
             "Subprocess liveness ping left unanswered: no SSE subscriber to vouch for the client (SPEC R2.6.5.3)"
         );
         return;
@@ -1233,12 +1264,12 @@ fn answer_subprocess_ping(session: &Arc<Session>, id: Value) {
     let json_str = match serde_json::to_string(&answer) {
         Ok(s) => s,
         Err(e) => {
-            error!(session_id = %session.id, "Failed to serialize ping answer: {e}");
+            error!(session = %SessionLabel(&session.id), "Failed to serialize ping answer: {e}");
             return;
         }
     };
     debug!(
-        session_id = %session.id,
+        session = %SessionLabel(&session.id),
         subscribers,
         "Answering subprocess liveness ping on the client's behalf (live push channel)"
     );
@@ -1259,7 +1290,7 @@ fn deliver_ping_answer(session: &Arc<Session>, json_str: String) {
     }
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         warn!(
-            session_id = %session.id,
+            session = %SessionLabel(&session.id),
             "Ping answer not delivered: subprocess channel busy and no runtime to retry on"
         );
         return;
@@ -1270,7 +1301,7 @@ fn deliver_ping_answer(session: &Arc<Session>, json_str: String) {
             .send_serialized_to_subprocess(json_str, "Failed to answer liveness ping")
             .await
         {
-            warn!(session_id = %session.id, "Ping answer not delivered: {e}");
+            warn!(session = %SessionLabel(&session.id), "Ping answer not delivered: {e}");
         }
     });
 }
@@ -1358,15 +1389,33 @@ fn broadcast_to_subscribers(session: &Arc<Session>, value: &Value, line: &str) {
     let receiver_count = session.broadcast_tx.receiver_count();
     if receiver_count == 0 {
         warn!(
-            session_id = %session.id,
+            session = %SessionLabel(&session.id),
             method = %value.get("method").and_then(|m| m.as_str()).unwrap_or("<none>"),
             "Broadcasting to 0 SSE subscribers - event will be dropped (SSE stream not yet open)"
         );
     } else {
-        debug!(session_id = %session.id, receiver_count = receiver_count, "Broadcasting to SSE subscribers");
+        debug!(session = %SessionLabel(&session.id), receiver_count = receiver_count, "Broadcasting to SSE subscribers");
     }
     let id = session.assign_event_id(line);
     let _ = session.broadcast_tx.send((id, line.to_string()));
+}
+
+/// Longest part of a worker line that is not a frame written to the log, in
+/// characters (root SPEC R-LOG.10).
+const UNPARSED_LINE_LOG_MAX_CHARS: usize = 200;
+
+/// The log text for a line on a worker's stdout that is not JSON (root SPEC
+/// R-LOG.10).
+///
+/// Such a line is whatever the worker, or a program it started, printed where
+/// a frame was expected: a panic message, a banner, a command's output. It
+/// was logged whole at `warn`. It is now redacted by the function operation
+/// output goes through and clipped, with a note of how much was cut.
+fn unparsed_line_log_text(line: &str) -> String {
+    format!(
+        "Failed to parse JSON from subprocess: {}",
+        ahma_log_monitor::safe_log_text(line, UNPARSED_LINE_LOG_MAX_CHARS)
+    )
 }
 
 /// Process a single line received from subprocess stdout.
@@ -1375,14 +1424,14 @@ fn broadcast_to_subscribers(session: &Arc<Session>, value: &Value, line: &str) {
 /// (notifications and server → client requests) to SSE subscribers and drives
 /// sandbox state transitions.
 fn dispatch_subprocess_line(session: &Arc<Session>, line: &str, colored_output: bool) {
-    debug!(session_id = %session.id, "Received from subprocess: {}", line);
+    debug!(session = %SessionLabel(&session.id), "Received from subprocess: {}", line);
 
     if colored_output {
         echo_stdout_frame(&session.id, line);
     }
 
     let Ok(value) = serde_json::from_str::<Value>(line) else {
-        warn!(session_id = %session.id, "Failed to parse JSON from subprocess: {}", line);
+        warn!(session = %SessionLabel(&session.id), "{}", unparsed_line_log_text(line));
         return;
     };
 
@@ -1540,14 +1589,14 @@ impl SessionManager {
             }
             let missed = session.record_liveness_miss();
             warn!(
-                session_id = %session.id,
+                session = %SessionLabel(&session.id),
                 missed,
                 max = Self::MAX_MISSED_LIVENESS_PINGS,
                 "Liveness ping to real client went unanswered"
             );
             if missed >= Self::MAX_MISSED_LIVENESS_PINGS {
                 warn!(
-                    session_id = %session.id,
+                    session = %SessionLabel(&session.id),
                     "Client unresponsive to {} consecutive liveness pings; terminating session",
                     missed
                 );
@@ -1606,12 +1655,12 @@ impl SessionManager {
         }
         match self.lock_sandbox(session_id, &[]).await {
             Ok(true) => info!(
-                session_id = %session_id,
+                session = %SessionLabel(session_id),
                 "Bridge: auto-locked sandbox from default_scope (no client roots needed)"
             ),
             Ok(false) => {} // already locked
             Err(e) => tracing::warn!(
-                session_id = %session_id,
+                session = %SessionLabel(session_id),
                 "Bridge: auto-lock from default_scope failed: {}",
                 e
             ),
@@ -1634,7 +1683,7 @@ impl SessionManager {
 
         for (session_id, reason) in to_terminate {
             tracing::info!(
-                session_id = %session_id,
+                session = %SessionLabel(&session_id),
                 reason = ?reason,
                 "Inline pruning stale session before session creation"
             );
@@ -1672,7 +1721,7 @@ impl SessionManager {
         };
 
         tracing::info!(
-            session_id = %evict_id,
+            session = %SessionLabel(&evict_id),
             "Evicting oldest inactive session (0 SSE receivers for >5s) to accommodate new session"
         );
         let _ = self
@@ -1770,7 +1819,7 @@ impl SessionManager {
         self.ensure_session_capacity().await?;
 
         let session_id = Uuid::new_v4().to_string();
-        info!(session_id = %session_id, "Creating new session");
+        info!(session = %SessionLabel(&session_id), "Creating new session");
 
         let PeerStreams {
             stdin,
@@ -1857,7 +1906,7 @@ impl SessionManager {
             .transition_to_failed(reason.to_string())
         {
             warn!(
-                session_id = %session_id,
+                session = %SessionLabel(session_id),
                 error = %e,
                 "Could not mark sandbox Failed (already in a terminal state)"
             );
@@ -1889,7 +1938,7 @@ impl SessionManager {
             return match &self.config.default_scope {
                 Some(scope) => {
                     info!(
-                        session_id = %session_id,
+                        session = %SessionLabel(session_id),
                         fallback_scope = %scope.display(),
                         "Client provided no roots; using explicit fallback sandbox scope"
                     );
@@ -1897,7 +1946,7 @@ impl SessionManager {
                 }
                 None => {
                     warn!(
-                        session_id = %session_id,
+                        session = %SessionLabel(session_id),
                         "Rejecting sandbox lock: client provided no roots and no explicit fallback scope is configured"
                     );
                     Err(BridgeError::Communication(format!(
@@ -1909,7 +1958,7 @@ impl SessionManager {
         }
 
         warn!(
-            session_id = %session_id,
+            session = %SessionLabel(session_id),
             provided_roots = roots.len(),
             "Rejecting sandbox lock: roots/list contained no valid file:// URIs"
         );
@@ -1921,7 +1970,7 @@ impl SessionManager {
     /// Look up a session that exists and has not been terminated.
     fn live_session(&self, session_id: &str) -> Result<Arc<Session>> {
         let session = self.sessions.get(session_id).ok_or_else(|| {
-            BridgeError::Communication(format!("Session not found: {}", session_id))
+            BridgeError::Communication(format!("Session not found: {}", SessionLabel(session_id)))
         })?;
 
         if session.is_terminated() {
@@ -2008,7 +2057,7 @@ impl SessionManager {
     /// 2) Explicit server fallback scope (if configured)
     pub async fn lock_sandbox(&self, session_id: &str, roots: &[McpRoot]) -> Result<bool> {
         let session = self.sessions.get(session_id).ok_or_else(|| {
-            BridgeError::Communication(format!("Session not found: {}", session_id))
+            BridgeError::Communication(format!("Session not found: {}", SessionLabel(session_id)))
         })?;
 
         // Check if already locked using state machine
@@ -2022,7 +2071,7 @@ impl SessionManager {
         let scopes = self.resolve_sandbox_scopes(session_id, roots)?;
 
         info!(
-            session_id = %session_id,
+            session = %SessionLabel(session_id),
             sandbox_scopes = ?scopes,
             "Locking sandbox scope(s) for session"
         );
@@ -2033,7 +2082,7 @@ impl SessionManager {
             .sandbox_state_machine
             .transition_to_configuring(scopes)
         {
-            warn!(session_id = %session_id, error = %e, "Failed to transition sandbox state to Configuring");
+            warn!(session = %SessionLabel(session_id), error = %e, "Failed to transition sandbox state to Configuring");
         }
 
         Ok(true)
@@ -2062,7 +2111,7 @@ impl SessionManager {
     /// ignore the notification.
     pub async fn handle_roots_changed(&self, session_id: &str) -> Result<bool> {
         let session = self.sessions.get(session_id).ok_or_else(|| {
-            BridgeError::Communication(format!("Session not found: {}", session_id))
+            BridgeError::Communication(format!("Session not found: {}", SessionLabel(session_id)))
         })?;
 
         if matches!(
@@ -2071,7 +2120,7 @@ impl SessionManager {
         ) {
             // Sandbox not yet locked - allow as part of the normal handshake.
             warn!(
-                session_id = %session_id,
+                session = %SessionLabel(session_id),
                 "Roots change received before sandbox lock - allowing"
             );
             return Ok(false);
@@ -2086,7 +2135,7 @@ impl SessionManager {
             .scopes()
             .map(<[_]>::to_vec);
         warn!(
-            session_id = %session_id,
+            session = %SessionLabel(session_id),
             sandbox_scopes = ?scopes,
             "Roots change after sandbox lock ignored - committed scope is immutable (session kept)"
         );
@@ -2104,7 +2153,7 @@ impl SessionManager {
                 count.fetch_sub(1, Ordering::SeqCst);
             }
             info!(
-                session_id = %session_id,
+                session = %SessionLabel(session_id),
                 reason = ?reason,
                 "Terminating session"
             );
@@ -2156,7 +2205,7 @@ impl SessionManager {
                     .is_err()
             {
                 warn!(
-                    session_id = %session_id,
+                    session = %SessionLabel(session_id),
                     grace_secs = PEER_SHUTDOWN_GRACE.as_secs(),
                     "Peer shutdown did not complete within the grace period; \
                      abandoning it so termination can finish"
@@ -2230,7 +2279,7 @@ impl SessionManager {
             tokio::select! {
                 // Handle outgoing messages (HTTP -> Stdio)
                 Some(msg) = rx.recv() => {
-                    debug!(session_id = %session.id, "Sending to subprocess: {}", msg);
+                    debug!(session = %SessionLabel(&session.id), "Sending to subprocess: {}", msg);
 
                     // Echo STDIN in cyan if colored output is enabled
                     if colored_output {
@@ -2250,11 +2299,11 @@ impl SessionManager {
                             dispatch_subprocess_line(&session, &line, colored_output);
                         }
                         Some(Ok(None)) | None => {
-                            warn!(session_id = %session.id, "Subprocess stdout closed - assuming crash or exit");
+                            warn!(session = %SessionLabel(&session.id), "Subprocess stdout closed - assuming crash or exit");
                             break;
                         }
                         Some(Err(e)) => {
-                            error!(session_id = %session.id, "Failed to read stdout: {}", e);
+                            error!(session = %SessionLabel(&session.id), "Failed to read stdout: {}", e);
                             break;
                         }
                     }
@@ -2273,7 +2322,7 @@ impl SessionManager {
                         // An empty line, or stderr closed: nothing to echo.
                         Ok(Some(_) | None) => {}
                         Err(e) => {
-                            error!(session_id = %session.id, "Failed to read stderr: {}", e);
+                            error!(session = %SessionLabel(&session.id), "Failed to read stderr: {}", e);
                         }
                     }
                 }
@@ -2290,7 +2339,7 @@ impl SessionManager {
                         notified.await;
                     }
                 } => {
-                    info!(session_id = %session.id, "Session terminated, stopping I/O handler");
+                    info!(session = %SessionLabel(&session.id), "Session terminated, stopping I/O handler");
                     break;
                 }
             }
@@ -2921,6 +2970,234 @@ mod session_logic_tests {
         assert_eq!(short_id("ääääääääx"), "[ääääääää]");
     }
 
+    /// A made-up id in the shape of the UUID the bridge mints.
+    const FAKE_SESSION_ID: &str = "0a1b2c3d-CANA-4RYv-alue-0123456789ab";
+
+    /// R-LOG.11: a log line names a session by the first eight characters of
+    /// its id, through `%` and through `?` alike.
+    #[test]
+    fn a_session_label_is_the_first_eight_characters_of_the_id() {
+        let shown = SessionLabel(FAKE_SESSION_ID).to_string();
+        assert!(
+            shown == "0a1b2c3d",
+            "Display is not the first eight characters"
+        );
+        assert!(
+            format!("{:?}", SessionLabel(FAKE_SESSION_ID)) == "0a1b2c3d",
+            "Debug shows something Display does not"
+        );
+        assert!(
+            format!("{:?}", Some(SessionLabel(FAKE_SESSION_ID))) == "Some(0a1b2c3d)",
+            "an optional label shows more than the label"
+        );
+        // An id shorter than the label, and one whose eighth byte is inside a
+        // character, are shown without a panic.
+        assert!(SessionLabel("short").to_string() == "short");
+        assert!(SessionLabel("").to_string().is_empty());
+        assert!(SessionLabel("ääääääääx").to_string() == "ääääääää");
+    }
+
+    /// R-LOG.11: the callers of these functions log the error they return, so
+    /// the error names the session by its label too.
+    #[tokio::test]
+    async fn an_unknown_session_error_does_not_hold_the_id() {
+        let mgr = SessionManager::new(test_config(None, 8));
+        let lock = mgr
+            .lock_sandbox(FAKE_SESSION_ID, &[])
+            .await
+            .expect_err("locking an unknown session fails");
+        let roots = mgr
+            .handle_roots_changed(FAKE_SESSION_ID)
+            .await
+            .expect_err("a roots change for an unknown session fails");
+        let Err(live) = mgr.live_session(FAKE_SESSION_ID) else {
+            panic!("an unknown session is not live");
+        };
+        for error in [lock, roots, live] {
+            let text = error.to_string();
+            assert!(
+                text.contains("Session not found: 0a1b2c3d"),
+                "the error does not name the session by its label"
+            );
+            assert!(
+                !text.contains("CANA"),
+                "the error holds more of the id than its label"
+            );
+        }
+    }
+
+    /// The text between the parentheses of every log macro call in `source`,
+    /// with the line the call starts on.
+    ///
+    /// The macro names are put together here, and the checks below build their
+    /// samples the same way, because this file is one of the files scanned: a
+    /// call written out in full in this module would be read as a real one.
+    fn log_macro_calls(source: &str) -> Vec<(usize, &str)> {
+        let mut calls = Vec::new();
+        for level in ["trace", "debug", "info", "warn", "error"] {
+            let opener = format!("{level}!(");
+            let mut from = 0;
+            while let Some(found) = source[from..].find(&opener) {
+                let start = from + found;
+                let args = start + opener.len();
+                from = args;
+                // A longer macro name that ends in a level is not a log macro.
+                let glued = source[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                if glued {
+                    continue;
+                }
+                let end = args + closing_paren(&source[args..]);
+                let line = source[..start].matches('\n').count() + 1;
+                calls.push((line, &source[args..end]));
+            }
+        }
+        calls
+    }
+
+    /// Byte offset in `text` of the `)` that closes a call whose arguments
+    /// `text` starts with, or the length of `text` if nothing closes it. A
+    /// parenthesis inside a string literal does not count.
+    fn closing_paren(text: &str) -> usize {
+        let mut depth = 1usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (at, c) in text.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => in_string = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at;
+                    }
+                }
+                _ => {}
+            }
+        }
+        text.len()
+    }
+
+    /// `call` with every `SessionLabel(…)` taken out.
+    fn without_labels(call: &str) -> String {
+        const LABEL: &str = "SessionLabel(";
+        let mut kept = String::new();
+        let mut rest = call;
+        while let Some(found) = rest.find(LABEL) {
+            kept.push_str(&rest[..found]);
+            let inside = &rest[found + LABEL.len()..];
+            rest = inside.get(closing_paren(inside) + 1..).unwrap_or("");
+        }
+        kept.push_str(rest);
+        kept
+    }
+
+    /// Whether `text` reads a field called `id`, as in `session.id`.
+    fn reads_an_id_field(text: &str) -> bool {
+        const FIELD: &str = ".id";
+        text.match_indices(FIELD).any(|(at, _)| {
+            !text[at + FIELD.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+    }
+
+    /// The lines of `source` where a log macro names a session id outside a
+    /// `SessionLabel(…)`: a name that holds `session_id`, in the arguments or
+    /// inside the message's braces, or a read of a field called `id`.
+    fn log_calls_without_a_label(source: &str) -> Vec<usize> {
+        let mut lines: Vec<usize> = log_macro_calls(source)
+            .into_iter()
+            .filter(|(_, call)| {
+                let unlabelled = without_labels(call);
+                unlabelled.contains("session_id") || reads_an_id_field(&unlabelled)
+            })
+            .map(|(line, _)| line)
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    /// The scan below is only worth having if it sees what it is for.
+    #[test]
+    fn the_log_scan_sees_a_raw_session_id_and_accepts_a_label() {
+        let opener = ["warn", "!("].concat();
+        let call = |args: &str| format!("    {opener}{args});\n");
+        let seen = |args: &str| !log_calls_without_a_label(&call(args)).is_empty();
+
+        assert!(seen("session_id = %session_id, \"gone\""), "a raw field");
+        assert!(seen("\"ended {}\", session.id"), "a field read");
+        assert!(seen("\"ended {new_session_id}\""), "a name in the message");
+        assert!(
+            seen("session_id = %SessionLabel(&id), \"gone\""),
+            "the old field name"
+        );
+        assert!(
+            seen("\n        session = %self.id,\n        \"gone (for good)\"\n    "),
+            "a call over several lines"
+        );
+        assert!(
+            seen("\"gone :)\", session.id"),
+            "a field read after a parenthesis in the message"
+        );
+
+        assert!(
+            !seen("session = %SessionLabel(&session.id), \"gone (for good :)\""),
+            "a label, with a parenthesis in the message"
+        );
+        assert!(
+            !seen("session = %SessionLabel(session_id.unwrap_or(\"\")), \"refused\""),
+            "a label around a longer expression"
+        );
+        assert!(!seen("event_id = id, \"an identifier, no session\""));
+
+        // The line reported is the line the call starts on.
+        let second = format!("\n{}", call("session_id = %session_id, \"gone\""));
+        assert_eq!(log_calls_without_a_label(&second), vec![2]);
+    }
+
+    /// R-LOG.11: no log macro in the bridge formats a session id. A session is
+    /// named as `session = %SessionLabel(&id)`.
+    ///
+    /// The three files are compiled into this test, so it reads nothing at run
+    /// time. It checks names, not types: an id bound to a name that holds
+    /// neither `session_id` nor `.id` is not seen.
+    #[test]
+    fn no_log_macro_formats_a_raw_session_id() {
+        // Written in two parts so this file does not hold the text it rejects.
+        let old_span_field = [".record(", "\"session_id\""].concat();
+        for (file, source) in [
+            ("bridge.rs", include_str!("bridge.rs")),
+            ("request_handler.rs", include_str!("request_handler.rs")),
+            ("session.rs", include_str!("session.rs")),
+        ] {
+            let lines = log_calls_without_a_label(source);
+            assert!(
+                lines.is_empty(),
+                "{file}: a log macro names a session id without SessionLabel on line(s) \
+                 {lines:?}. Write `session = %SessionLabel(&id)` (root SPEC R-LOG.11)."
+            );
+            assert!(
+                !source.contains(&old_span_field),
+                "{file}: a span records a whole session id. Record its SessionLabel \
+                 (root SPEC R-LOG.11)."
+            );
+        }
+    }
+
     #[test]
     fn terminated_flag_round_trips() {
         let (session, _rx) = make_test_session();
@@ -3320,6 +3597,33 @@ mod session_logic_tests {
             false,
         );
         assert!(session.is_sandbox_locked());
+    }
+
+    /// R-LOG.10: a worker line that is not a frame is logged redacted and
+    /// clipped, not whole.
+    #[test]
+    fn an_unparsed_worker_line_is_logged_redacted_and_clipped() {
+        let line = format!(
+            "thread 'main' panicked: Authorization: Bearer CANARYvalue0123456789 {}",
+            "x".repeat(5_000)
+        );
+        let text = unparsed_line_log_text(&line);
+        assert!(
+            text.starts_with("Failed to parse JSON from subprocess: thread 'main' panicked: "),
+            "the start of the line is not shown"
+        );
+        assert!(!text.contains("CANARY"), "a secret in the line was logged");
+        assert!(
+            text.ends_with(" more characters not shown]"),
+            "the cut is not noted"
+        );
+        assert!(text.chars().count() < 300, "the logged text is not bounded");
+
+        // A short line is shown as it is.
+        assert_eq!(
+            unparsed_line_log_text("this is not json"),
+            "Failed to parse JSON from subprocess: this is not json"
+        );
     }
 
     #[test]

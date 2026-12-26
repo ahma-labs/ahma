@@ -251,12 +251,14 @@ impl HttpMcpTransport {
             .add_scopes(scopes)
             .url();
 
-        info!("Please open this URL in your browser to authenticate:");
-        info!("{}", auth_url);
+        info!("{}", authorize_url_log_text(&auth_url));
+        // The person's copy of the URL. A failed write is not fatal: the
+        // browser may still open.
+        let _ = show_authorize_url(&mut std::io::stderr().lock(), &auth_url);
 
         if webbrowser::open(auth_url.as_str()).is_err() {
             error!(
-                "Failed to open web browser automatically. Please copy the URL and open it manually."
+                "Failed to open web browser automatically. Copy the URL from standard error and open it manually."
             );
         }
 
@@ -380,11 +382,63 @@ impl HttpMcpTransport {
     }
 }
 
+/// Longest part of a server's error body kept in an error and written to the
+/// log, in characters (root SPEC R-LOG.10).
+const ERROR_BODY_MAX_CHARS: usize = 300;
+
+/// Longest part of a response body that is not JSON-RPC written to the log,
+/// in characters (root SPEC R-LOG.10).
+const BODY_PREVIEW_MAX_CHARS: usize = 100;
+
+/// The log line that says where the person is sent to sign in (root SPEC
+/// R-LOG.10): the authorization endpoint, without its query.
+///
+/// The query holds this sign-in's `state` and PKCE challenge. Whoever reads
+/// `state` while the sign-in is open can answer the loopback callback in the
+/// person's place, and the log can be read by every sandboxed command and by
+/// the model. The whole URL goes to the person through [`show_authorize_url`].
+fn authorize_url_log_text(auth_url: &Url) -> String {
+    let mut shown = auth_url.clone();
+    shown.set_query(None);
+    shown.set_fragment(None);
+    // Each of these fails only for a URL that cannot hold credentials.
+    let _ = shown.set_username("");
+    let _ = shown.set_password(None);
+    format!(
+        "Opening the browser to sign in at {shown} (query not shown). \
+         The whole URL is on standard error."
+    )
+}
+
+/// Give the person the URL to open, on `out` (root SPEC R-LOG.10).
+///
+/// The caller passes standard error. That is not the log, which sandboxed
+/// commands can read, and it is not standard output, which is the MCP stream
+/// in `ahma serve stdio`.
+fn show_authorize_url(out: &mut impl Write, auth_url: &Url) -> std::io::Result<()> {
+    writeln!(out, "Open this URL in your browser to sign in:\n{auth_url}")
+}
+
+/// The text of the error for a response that is not a success (root SPEC
+/// R-LOG.10): the status and the start of the body, on one line, redacted and
+/// clipped.
+///
+/// The body is a remote server's, or a gateway's in front of it, and can echo
+/// the request with its `Authorization` header. This text is logged at
+/// `error` and is the message of the error the caller gets, which is logged
+/// and shown again further up. It held the whole body.
+fn http_error_text(status: reqwest::StatusCode, body: &str) -> String {
+    format!(
+        "HTTP Error: {status} - {}",
+        ahma_log_monitor::safe_log_text(body, ERROR_BODY_MAX_CHARS)
+    )
+}
+
 async fn read_success_response_bytes(res: reqwest::Response) -> Result<bytes::Bytes> {
     if !res.status().is_success() {
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
-        let err_msg = format!("HTTP Error: {} - {}", status, text);
+        let err_msg = http_error_text(status, &text);
         error!("{}", err_msg);
         return Err(McpHttpError::Custom(err_msg));
     }
@@ -400,12 +454,15 @@ async fn forward_response_body(
     }
     let msg = serde_json::from_slice::<RxJsonRpcMessage<RoleClient>>(body_bytes).map_err(|e| {
         error!("Failed to parse response body: {}", e);
-        // Start of body for debugging context (first 100 chars)
-        let preview = String::from_utf8_lossy(body_bytes)
-            .chars()
-            .take(100)
-            .collect::<String>();
-        error!("Response body start: {:?}", preview);
+        // Start of the body for debugging context, redacted and clipped
+        // (root SPEC R-LOG.10).
+        error!(
+            "Response body start: {}",
+            ahma_log_monitor::safe_log_text(
+                &String::from_utf8_lossy(body_bytes),
+                BODY_PREVIEW_MAX_CHARS
+            )
+        );
         McpHttpError::Json(e)
     })?;
     sender.send(msg).await.map_err(|e| {
@@ -1029,6 +1086,112 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("HTTP Error"), "unexpected error: {msg}");
         assert!(msg.contains("500"), "error should include status: {msg}");
+
+        unsafe {
+            env::remove_var(TOKEN_PATH_ENV);
+        }
+    }
+
+    // ── What a sign-in and a server's error leave in the log (R-LOG.10) ──────
+
+    /// A made-up value, long enough for the bearer rule.
+    const CANARY: &str = "CANARYvalue0123456789";
+
+    /// An authorization URL in the shape `oauth2` builds, with made-up values.
+    fn fake_authorize_url() -> Url {
+        Url::parse(&format!(
+            "https://auth.example.test/authorize?response_type=code&client_id=abc\
+             &state={CANARY}&code_challenge=CANARYchallenge0123456789\
+             &code_challenge_method=S256"
+        ))
+        .unwrap()
+    }
+
+    /// The log names the endpoint. The `state` and the PKCE challenge stay out
+    /// of it.
+    #[test]
+    fn the_authorize_url_is_logged_without_its_query() {
+        let text = authorize_url_log_text(&fake_authorize_url());
+        assert!(
+            !text.contains("CANARY"),
+            "the state or the PKCE challenge was logged"
+        );
+        assert!(!text.contains("client_id"), "part of the query was logged");
+        assert!(
+            text.contains("https://auth.example.test/authorize (query not shown)"),
+            "the endpoint is not named"
+        );
+    }
+
+    /// The person still gets the whole URL, on the stream the caller chose.
+    #[test]
+    fn the_person_is_shown_the_whole_authorize_url() {
+        let url = fake_authorize_url();
+        let mut out = Vec::new();
+        show_authorize_url(&mut out, &url).unwrap();
+        let shown = String::from_utf8(out).unwrap();
+        assert!(
+            shown.contains(url.as_str()),
+            "the URL shown is not the URL to open"
+        );
+        assert!(shown.ends_with('\n'), "the URL does not end its line");
+    }
+
+    /// A server's error body is on one line, redacted and clipped.
+    #[test]
+    fn an_http_error_body_is_redacted_and_clipped() {
+        let body = format!(
+            "upstream said no\nAuthorization: Bearer {CANARY}\n{}",
+            "x".repeat(5_000)
+        );
+        let text = http_error_text(reqwest::StatusCode::BAD_GATEWAY, &body);
+        assert!(
+            text.starts_with("HTTP Error: 502 Bad Gateway - upstream said no "),
+            "the status and the start of the body are not shown"
+        );
+        assert!(!text.contains("CANARY"), "a secret in the body was kept");
+        assert!(!text.contains('\n'), "the text is not on one line");
+        assert!(
+            text.ends_with(" more characters not shown]"),
+            "the cut is not noted"
+        );
+        assert!(text.chars().count() < 400, "the text is not bounded");
+
+        assert_eq!(
+            http_error_text(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "boom"),
+            "HTTP Error: 500 Internal Server Error - boom"
+        );
+    }
+
+    /// The same, through the transport: the error `send` returns for a failed
+    /// request holds the status, and neither the secret nor the whole body.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn send_reports_an_error_body_redacted_and_clipped() {
+        use rmcp::transport::Transport;
+        use wiremock::ResponseTemplate;
+
+        let _guard = token_env_guard().lock();
+        let tmp = tempdir().unwrap();
+        let body = format!("Authorization: Bearer {CANARY}\n{}", "x".repeat(5_000));
+        let (_server, mut transport) = spawn_authenticated_mock_transport(
+            &tmp.path().join("redacted_err_token.json"),
+            "any",
+            ResponseTemplate::new(502).set_body_string(body),
+        )
+        .await;
+
+        let err = transport
+            .send(ping_rpc_request())
+            .await
+            .expect_err("send must surface a non-2xx HTTP status");
+        let msg = err.to_string();
+        assert!(msg.contains("502"), "the status is not in the error");
+        assert!(
+            !msg.contains("CANARY"),
+            "a secret in the body is in the error"
+        );
+        assert!(msg.chars().count() < 500, "the error holds the whole body");
 
         unsafe {
             env::remove_var(TOKEN_PATH_ENV);

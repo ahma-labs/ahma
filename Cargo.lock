@@ -205,6 +205,7 @@ name = "ahma_http_bridge"
 version = "0.24.0"
 dependencies = [
  "ahma_common",
+ "ahma_log_monitor",
  "ahma_mcp",
  "ahma_test_support",
  "anyhow",
@@ -254,6 +255,7 @@ name = "ahma_http_mcp_client"
 version = "0.24.0"
 dependencies = [
  "ahma_common",
+ "ahma_log_monitor",
  "anyhow",
  "async-stream",
  "async-trait",

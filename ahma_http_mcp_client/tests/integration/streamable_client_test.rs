@@ -552,6 +552,88 @@ async fn tools_list_non_2xx_errors() {
     server.abort();
 }
 
+/// A gateway's error page that repeats the request it refused, with a made-up
+/// credential, and is longer than an error is allowed to be.
+fn echoing_error_body() -> String {
+    format!(
+        "refused\nAuthorization: Bearer CANARYvalue0123456789\n{}",
+        "x".repeat(5_000)
+    )
+}
+
+async fn spawn_echoing_error(status: StatusCode) -> (String, tokio::task::JoinHandle<()>) {
+    let answer = move || async move { (status, echoing_error_body()) };
+    spawn_router(Router::new().route("/mcp", post(answer))).await
+}
+
+/// SPEC R-LOG.10: what a server sent back with an error is kept on one line,
+/// without the secret in it, and cut. No assertion prints the text.
+fn assert_safe(text: &str, limit: usize) {
+    assert!(text.contains("refused"), "the start of the body is gone");
+    assert!(!text.contains("CANARY"), "the credential is still there");
+    assert!(
+        !text.contains("refused\n"),
+        "the body's own line break is kept"
+    );
+    assert!(
+        text.contains("more characters not shown"),
+        "the text does not say it was cut"
+    );
+    assert!(text.chars().count() < limit, "the body was not cut");
+}
+
+#[tokio::test]
+async fn a_tools_list_error_keeps_no_secret_from_the_body() {
+    let (mcp_url, server) = spawn_echoing_error(StatusCode::FORBIDDEN).await;
+    let err = attach_client(&mcp_url, "s6")
+        .tools_list()
+        .await
+        .expect_err("non-2xx tools/list must error");
+    assert_safe(&format!("{err:#}"), 1_000);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_failed_handshake_keeps_no_secret_from_the_body() {
+    let (mcp_url, server) = spawn_echoing_error(StatusCode::UNAUTHORIZED).await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let err = StreamableHttpMcpClient::connect(connector(&mcp_url), connect_opts(tmp.path()))
+        .await
+        .expect_err("missing session header must fail the handshake");
+    assert_safe(&format!("{err:#}"), 1_500);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_refused_tool_call_keeps_no_secret_from_the_body() {
+    for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::CONFLICT] {
+        let (mcp_url, server) = spawn_echoing_error(status).await;
+        let outcome = attach_client(&mcp_url, "s7")
+            .call_tool("x", json!({}), ConflictRetryPolicy::NONE)
+            .await
+            .expect("a refusal is an outcome, not an Err");
+        let body = match outcome {
+            ToolCallOutcome::HttpError { body, .. }
+            | ToolCallOutcome::SandboxInitializing { body } => body,
+            ToolCallOutcome::Success(_) => panic!("the server refused the call"),
+        };
+        assert_safe(&body, 2_500);
+        server.abort();
+    }
+}
+
+/// SPEC R-LOG.11: a client printed for debugging names its session by a label.
+#[test]
+fn a_printed_client_does_not_hold_the_session_id() {
+    let client = attach_client(
+        "http://127.0.0.1:9/mcp",
+        "0a1b2c3d-CANA-4RYv-alue-0123456789ab",
+    );
+    let printed = format!("{client:?}");
+    assert!(printed.contains("0a1b2c3d"), "the session is not named");
+    assert!(!printed.contains("CANA"), "the whole session id is printed");
+}
+
 // ─── Session teardown ────────────────────────────────────────────────────────
 
 #[tokio::test]

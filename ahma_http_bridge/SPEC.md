@@ -2,7 +2,7 @@
 
 * **Status**: Approved
 * **License**: MIT OR Apache-2.0
-* **Depends on**: `ahma_common` (dev: `ahma_mcp`, `ahma_test_support`)
+* **Depends on**: `ahma_common`, `ahma_log_monitor` (dev: `ahma_mcp`, `ahma_test_support`)
 * **Used by**: `ahma_mcp` (`ahma serve http|unix` and the per-user hub embed it); the
   standalone `ahma_http_bridge` binary exists for end-to-end tests
 
