@@ -203,6 +203,13 @@ textarea.input { resize: vertical; min-height: 64px; max-height: 240px; field-si
 .gate-options { display: flex; flex-wrap: wrap; gap: 10px 12px; margin-top: 4px; align-items: flex-start; }
 .opt { display: grid; gap: 4px; max-width: 100%; }
 .opt-hint { font-size: 12px; max-width: 28ch; }
+/* The step of an answer that is saved: what it writes, then the button that saves. */
+.gate-confirm {
+  display: grid; gap: 8px; justify-items: start;
+  margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--border);
+}
+.gate-confirm-text { white-space: pre-wrap; }
+.gate-confirm-warning { color: var(--warn); white-space: pre-wrap; }
 
 /* ── work ── */
 

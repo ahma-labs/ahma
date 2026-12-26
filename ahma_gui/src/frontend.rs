@@ -5,9 +5,16 @@
 //! presenting the state means projecting it into the page's wire types and
 //! publishing the result for every open stream.
 //!
-//! It decides nothing. Every answer goes through [`ahma_tui::controller`], which
-//! holds the rules; what it adds is what only a surface can know — which tab is
-//! looking at a question, and whether anyone is looking at all.
+//! Every answer goes through [`ahma_tui::controller`], which holds the rules;
+//! what this adds is what only a surface can know: which tab is looking at a
+//! question, which tab was shown what a saved answer writes (SPEC R-GUI.16),
+//! and whether anyone is looking at all.
+//!
+//! One rule is kept here as well as there. An answer that is saved is refused
+//! for a session that may not save before the controller is called
+//! (`may_give`), and the controller refuses it again (R-GUI.9). Both ask
+//! [`controller::is_saving_answer`] which answers those are, so the two layers
+//! cannot disagree.
 
 use crate::auth::TabId;
 use crate::dto::{WireIntent, WireLinkAnswer, WireReport, WireToolAnswer, WireWebAnswer};
@@ -62,7 +69,12 @@ pub enum WebInput {
 pub enum IntentError {
     Stale,
     NotArmed,
+    /// The first press of a saving answer: nothing was saved, and its step is
+    /// open (SPEC R-GUI.16). Not a failure; the page is sent the step.
     NeedsConfirm,
+    /// A press that would save, from a tab that has not had the step's text
+    /// on screen for the arming delay (SPEC R-GUI.16). Nothing was saved.
+    SaveLineNotRead,
     NotOffered,
     NotAllowed,
     Nothing,
@@ -106,6 +118,10 @@ struct TabEdge {
     /// Questions this tab reports on screen, in a visible, focused document, and
     /// since when (SPEC R-GUI.6).
     visible_since: HashMap<String, Instant>,
+    /// The question whose open step this tab reports wholly on screen, and
+    /// since when (SPEC R-GUI.16). Kept only while that step stays open and
+    /// the tab still shows the question.
+    save_line_since: Option<(String, Instant)>,
 }
 
 pub struct WebFrontend {
@@ -179,9 +195,18 @@ impl WebFrontend {
             // A tool approval is known by its operation's id.
             .chain(state.approval.iter().map(|g| g.op_id.as_str()))
             .collect();
+        // Nor is its record of a step's text, once that question has no step
+        // open or the tab no longer shows the question (SPEC R-GUI.16).
+        let step = controller::save_step(state);
         for tab in self.tabs.values_mut() {
             tab.visible_since
                 .retain(|id, _| asked.contains(&id.as_str()));
+            let kept = tab.save_line_since.as_ref().is_some_and(|(id, _)| {
+                tab.visible_since.contains_key(id) && step.as_ref().is_some_and(|s| s.id == *id)
+            });
+            if !kept {
+                tab.save_line_since = None;
+            }
         }
 
         let fresh = [
@@ -233,36 +258,82 @@ impl WebFrontend {
         }
     }
 
+    /// A press that would save counts only from a tab that reported the
+    /// step's text wholly on screen, in a visible, focused document, since
+    /// the step opened, and at least the arming delay ago (SPEC R-GUI.16). A
+    /// pointer's way of typing ahead is a double-click, so the step has a
+    /// delay of its own, counted from this tab's report as a question's is.
+    fn require_line_read(&self, tab: TabId, decision_id: &str) -> Result<(), IntentError> {
+        match self.tabs.get(&tab).and_then(|t| t.save_line_since.as_ref()) {
+            Some((id, since)) if id == decision_id && since.elapsed() >= self.arming => Ok(()),
+            _ => Err(IntentError::SaveLineNotRead),
+        }
+    }
+
+    /// Tell the session whether any tab has the text of the open step of
+    /// `decision_id` on screen. The session keeps one answer for the whole
+    /// surface (`Report::GateSaveLine`), so a tab that stops showing the text
+    /// must not take back what another tab still shows. Which tab may then
+    /// save is [`Self::require_line_read`].
+    fn tell_save_line(&self, decision_id: String, session: &mut Session) {
+        let visible = self.tabs.values().any(|t| {
+            t.save_line_since
+                .as_ref()
+                .is_some_and(|(id, _)| *id == decision_id)
+        });
+        controller::report(
+            &mut session.state,
+            Report::GateSaveLine {
+                decision_id,
+                visible,
+            },
+        );
+    }
+
     fn intent(
         &mut self,
         tab: TabId,
         intent: WireIntent,
         session: &mut Session,
     ) -> Result<(), IntentError> {
-        // A granting answer counts only from a tab that has had the question in
-        // front of it, visible and focused, for the arming delay (R-GUI.6). The
-        // session applies its own delay besides; denying never waits.
-        match &intent {
-            WireIntent::AnswerScopeGrant {
-                decision_id,
-                option,
-            } if option != "deny" => self.require_read(tab, decision_id)?,
-            WireIntent::AnswerWebApproval {
-                decision_id,
-                answer,
-            } if *answer != WireWebAnswer::Deny => self.require_read(tab, decision_id)?,
-            WireIntent::AnswerLinkAsk {
-                decision_id,
-                answer,
-            } if *answer != WireLinkAnswer::Deny => self.require_read(tab, decision_id)?,
-            WireIntent::AnswerToolApproval { op_id, answer }
-                if *answer != WireToolAnswer::Reject =>
-            {
-                self.require_read(tab, op_id)?
+        let intent = to_intent(intent);
+        // What this session may do comes first, as it does in the controller,
+        // so a tab learns nothing about timing from an answer that is not its
+        // session's to give (R-GUI.9).
+        may_give(&session.state, &intent)?;
+        let step = controller::save_step(&session.state);
+        // Whether this press would save: the step of this very answer is open.
+        let mut saving = false;
+        if let Some((question, answer)) = granting_answer(&intent) {
+            // A granting answer counts only from a tab that has had the
+            // question in front of it, visible and focused, for the arming
+            // delay (R-GUI.6). The session applies its own delay besides;
+            // denying never waits.
+            self.require_read(tab, question)?;
+            saving = step
+                .as_ref()
+                .is_some_and(|s| s.id == question && s.value == answer);
+            if saving {
+                self.require_line_read(tab, question)?;
             }
-            _ => {}
         }
-        controller::apply(&mut session.state, to_intent(intent)).map_err(IntentError::from)
+        let result = controller::apply(&mut session.state, intent);
+        // A step opened, closed or became another answer's: what a tab
+        // reported on screen was the text of the one before.
+        if controller::save_step(&session.state) != step {
+            for edge in self.tabs.values_mut() {
+                edge.save_line_since = None;
+            }
+        }
+        match result {
+            // This tab had shown the step's text, and the session has no
+            // report of it all the same. Nothing was saved, and the page is
+            // told so; a first press is the only one that opens a step.
+            Err(Refused::SaveLineNotShown | Refused::NeedsConfirmation) if saving => {
+                Err(IntentError::SaveLineNotRead)
+            }
+            other => other.map_err(IntentError::from),
+        }
     }
 
     fn report(&mut self, tab: TabId, report: WireReport, session: &mut Session) {
@@ -279,23 +350,100 @@ impl WebFrontend {
             WireReport::GateHidden { decision_id } => {
                 if let Some(edge) = self.tabs.get_mut(&tab) {
                     edge.visible_since.remove(&decision_id);
+                    // A tab that no longer shows the question does not show
+                    // its step either.
+                    if edge
+                        .save_line_since
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == decision_id)
+                    {
+                        edge.save_line_since = None;
+                    }
                 }
+                self.tell_save_line(decision_id, session);
             }
             WireReport::GateSaveLine {
                 decision_id,
                 visible,
-            } => controller::report(
-                &mut session.state,
-                Report::GateSaveLine {
-                    decision_id,
-                    visible,
-                },
-            ),
+            } => {
+                // It counts only for the step that is open now, from a tab
+                // that has the question itself on screen. A report made
+                // before the step opened was not about its text.
+                let open = controller::save_step(&session.state)
+                    .is_some_and(|step| step.id == decision_id);
+                if let Some(edge) = self.tabs.get_mut(&tab) {
+                    let shown = visible && open && edge.visible_since.contains_key(&decision_id);
+                    let same = edge
+                        .save_line_since
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == decision_id);
+                    if shown && !same {
+                        // Said again while still on screen, the delay keeps
+                        // running from the first report.
+                        edge.save_line_since = Some((decision_id.clone(), Instant::now()));
+                    } else if !shown && same {
+                        edge.save_line_since = None;
+                    }
+                }
+                self.tell_save_line(decision_id, session);
+            }
         }
     }
 }
 
-/// The page's allow-listed intent as the controller's.
+/// This crate's own refusal of an answer that is saved (SPEC R-GUI.9), kept as
+/// well as the controller's: for a session that may not save, such an answer
+/// is refused before the controller is called, so nothing of the session
+/// changes and no step opens. Which answers save is the controller's to say
+/// ([`controller::is_saving_answer`]), and its own refusal stays behind this
+/// one.
+fn may_give(state: &AppState, intent: &Intent) -> Result<(), IntentError> {
+    if !state.caps.persistent_answers && controller::is_saving_answer(state, intent) {
+        return Err(IntentError::NotAllowed);
+    }
+    Ok(())
+}
+
+/// A granting answer as a tab's reports and an open step name it: the question
+/// (a decision id, or a tool approval's operation id) and the answer's value.
+/// `None` for a refusal, and for an intent that answers no question.
+fn granting_answer(intent: &Intent) -> Option<(&str, &str)> {
+    match intent {
+        Intent::AnswerScopeGrant {
+            decision_id,
+            option,
+        } if option != "deny" => Some((decision_id.as_str(), option.as_str())),
+        Intent::AnswerWebApproval {
+            decision_id,
+            answer,
+        } => {
+            let value = match answer {
+                WebAnswer::Deny => return None,
+                WebAnswer::Once => "once",
+                WebAnswer::Session => "session",
+                WebAnswer::Always => "always",
+            };
+            Some((decision_id.as_str(), value))
+        }
+        Intent::AnswerLinkAsk {
+            decision_id,
+            choice,
+        } if *choice != LinkChoice::Deny => Some((decision_id.as_str(), choice.value())),
+        Intent::AnswerToolApproval { op_id, answer } => {
+            let value = match answer {
+                ToolAnswer::Reject => return None,
+                ToolAnswer::Once => "once",
+                ToolAnswer::Always => "always",
+            };
+            Some((op_id.as_str(), value))
+        }
+        _ => None,
+    }
+}
+
+/// The page's allow-listed intent as the controller's. It decides nothing: an
+/// answer that is saved becomes the controller's saving answer, and whether it
+/// is taken is `may_give`'s and the controller's.
 pub fn to_intent(wire: WireIntent) -> Intent {
     let op = |id: String, instance: Option<String>| OpKey {
         id,
@@ -323,6 +471,7 @@ pub fn to_intent(wire: WireIntent) -> Intent {
                 WireWebAnswer::Deny => WebAnswer::Deny,
                 WireWebAnswer::Once => WebAnswer::Once,
                 WireWebAnswer::Session => WebAnswer::Session,
+                WireWebAnswer::Always => WebAnswer::Always,
             },
         },
         WireIntent::AnswerLinkAsk {
@@ -333,6 +482,10 @@ pub fn to_intent(wire: WireIntent) -> Intent {
             choice: match answer {
                 WireLinkAnswer::Deny => LinkChoice::Deny,
                 WireLinkAnswer::Session => LinkChoice::Session,
+                WireLinkAnswer::AlwaysSiteThisRepo => LinkChoice::AlwaysSiteThisRepo,
+                WireLinkAnswer::AlwaysSiteAllRepos => LinkChoice::AlwaysSiteAllRepos,
+                WireLinkAnswer::AlwaysDomainThisRepo => LinkChoice::AlwaysDomainThisRepo,
+                WireLinkAnswer::AlwaysAnyThisRepo => LinkChoice::AlwaysAnyThisRepo,
             },
         },
         WireIntent::AnswerToolApproval { op_id, answer } => Intent::AnswerToolApproval {
@@ -340,6 +493,7 @@ pub fn to_intent(wire: WireIntent) -> Intent {
             answer: match answer {
                 WireToolAnswer::Reject => ToolAnswer::Reject,
                 WireToolAnswer::Once => ToolAnswer::Once,
+                WireToolAnswer::Always => ToolAnswer::Always,
             },
         },
         WireIntent::CancelOp { id, instance } => Intent::CancelOp {
@@ -381,7 +535,12 @@ impl Frontend for WebFrontend {
                 self.dirty = true;
             }
             WebInput::TabClosed(tab) => {
-                self.tabs.remove(&tab);
+                let gone = self.tabs.remove(&tab);
+                // What only that tab showed is shown by nobody now (SPEC
+                // R-GUI.16).
+                if let Some((decision_id, _)) = gone.and_then(|edge| edge.save_line_since) {
+                    self.tell_save_line(decision_id, session);
+                }
                 if self.tabs.is_empty() {
                     self.last_tab_closed = Some(Instant::now());
                 }
@@ -886,6 +1045,399 @@ mod tests {
         let (result, ()) = tokio::join!(run_session(&mut session, &mut frontend), drive);
         result.unwrap();
         assert!(session.state.scope_grant.is_some());
+    }
+
+    // ── an answer that is saved ─────────────────────────────────────────────
+    //
+    // These call the frontend as the session's loop does, with no loop
+    // running, so nothing here waits: a tab's standing is set back in time
+    // where a test needs the arming delay to have passed, and left as it is
+    // where the delay must not have.
+
+    /// Long enough ago for the arming delay to have passed.
+    fn long_ago() -> Instant {
+        Instant::now() - GRANT_ARMING_DELAY * 2
+    }
+
+    /// A frontend with tabs A and B open, as after their streams opened.
+    fn frontend_with_two_tabs() -> (WebFrontend, WebHandles) {
+        let (mut frontend, handles) = WebFrontend::new();
+        frontend.tabs.entry(TAB_A).or_default();
+        frontend.tabs.entry(TAB_B).or_default();
+        (frontend, handles)
+    }
+
+    /// A session over a private test home with a question of every kind, none
+    /// shown to a tab yet: the scope question `q` on top, then the web
+    /// question `w`, the github.com link question whose id is returned, and
+    /// the tool approval `op1`. With `may_save` it may give an answer that is
+    /// saved, which no session of this crate may yet (SPEC R-GUI.16); what it
+    /// saves goes to the test home and to the workspace returned with it.
+    fn session_with_every_question(
+        may_save: bool,
+    ) -> ((tempfile::TempDir, tempfile::TempDir), Session, String) {
+        let (home, mut session, link_id) = session_with_a_link_question();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = &mut session.state;
+        state.caps.persistent_answers = may_save;
+        state.workspace = workspace.path().display().to_string();
+        state.scope_grant = session_with_a_question().state.scope_grant.take();
+
+        let mut web = ahma_tui::state::WebApprovalGate::from_request(
+            ahma_common::web_approval::WebApprovalRequest {
+                decision_id: "w".into(),
+                domain: "example.com".into(),
+                url: "https://example.com/x".into(),
+                tool: Some("fetch_webpage".into()),
+            },
+        );
+        web.restart_arming(true);
+        state.web_approval = Some(web);
+
+        let mut tool = ahma_tui::state::ApprovalGate::new("op1", "list_dir", "list the folder");
+        tool.awaiting_presentation = true;
+        state.approval = Some(tool);
+        ((home, workspace), session, link_id)
+    }
+
+    fn scope_answer(option: &str) -> WireIntent {
+        WireIntent::AnswerScopeGrant {
+            decision_id: "q".into(),
+            option: option.into(),
+        }
+    }
+
+    fn web_always() -> WireIntent {
+        WireIntent::AnswerWebApproval {
+            decision_id: "w".into(),
+            answer: WireWebAnswer::Always,
+        }
+    }
+
+    fn tool_always() -> WireIntent {
+        WireIntent::AnswerToolApproval {
+            op_id: "op1".into(),
+            answer: WireToolAnswer::Always,
+        }
+    }
+
+    /// Every answer that is saved, of every question in
+    /// [`session_with_every_question`].
+    fn saving_answers(link_id: &str) -> Vec<WireIntent> {
+        let mut all: Vec<WireIntent> =
+            ahma_common::grant_prompt::options_for(GrantReason::StderrHeuristic)
+                .into_iter()
+                .filter(|o| o.decision.tier().is_persistent() && o.decision.access().is_some())
+                .map(|o| scope_answer(o.value))
+                .collect();
+        assert!(all.len() >= 2, "always and a 24-hour lease");
+        all.push(web_always());
+        all.extend(
+            [
+                WireLinkAnswer::AlwaysSiteThisRepo,
+                WireLinkAnswer::AlwaysSiteAllRepos,
+                WireLinkAnswer::AlwaysDomainThisRepo,
+                WireLinkAnswer::AlwaysAnyThisRepo,
+            ]
+            .map(|answer| link_answer(link_id, answer)),
+        );
+        all.push(tool_always());
+        all
+    }
+
+    /// `tab` has had the question `id` in front of it for longer than the
+    /// arming delay, and the session's own delay has passed too.
+    fn read(frontend: &mut WebFrontend, session: &mut Session, tab: TabId, id: &str) {
+        frontend.report(
+            tab,
+            WireReport::GateVisible {
+                decision_id: id.into(),
+            },
+            session,
+        );
+        let edge = frontend.tabs.get_mut(&tab).expect("the tab is open");
+        edge.visible_since.insert(id.into(), long_ago());
+        let state = &mut session.state;
+        if let Some(gate) = state.scope_grant.as_mut().filter(|g| g.decision_id == id) {
+            gate.shown_at = long_ago();
+        }
+        if let Some(gate) = state.web_approval.as_mut().filter(|g| g.decision_id == id) {
+            gate.shown_at = long_ago();
+        }
+        if let Some(gate) = state.link_ask.as_mut().filter(|g| g.decision_id == id) {
+            gate.shown_at = long_ago();
+        }
+        if let Some(gate) = state.approval.as_mut().filter(|g| g.op_id == id) {
+            gate.shown_at = long_ago();
+        }
+    }
+
+    /// `tab` reports whether the text of the open step of `id` is on screen.
+    fn line(frontend: &mut WebFrontend, session: &mut Session, tab: TabId, id: &str, on: bool) {
+        frontend.report(
+            tab,
+            WireReport::GateSaveLine {
+                decision_id: id.into(),
+                visible: on,
+            },
+            session,
+        );
+    }
+
+    /// `tab`'s report of the step's text was made longer ago than the arming
+    /// delay.
+    fn line_read(frontend: &mut WebFrontend, tab: TabId) {
+        let edge = frontend.tabs.get_mut(&tab).expect("the tab is open");
+        let shown = edge.save_line_since.as_mut();
+        shown.expect("the tab reported the step's text").1 = long_ago();
+    }
+
+    /// `tab`'s report of the step's text is as fresh as one can be: however
+    /// slowly a test runs, the arming delay has not passed since it.
+    fn line_just_shown(frontend: &mut WebFrontend, tab: TabId) {
+        let edge = frontend.tabs.get_mut(&tab).expect("the tab is open");
+        let shown = edge.save_line_since.as_mut();
+        shown.expect("the tab reported the step's text").1 = Instant::now() + GRANT_ARMING_DELAY;
+    }
+
+    /// SPEC R-GUI.9: an answer that is saved is refused here, before the
+    /// controller is called, for a session that may not save. That is every
+    /// saving answer of every kind of question, from a tab that has read the
+    /// question and from one that never saw it: the refusal says nothing
+    /// about timing. Nothing in the session changes and no step opens. The
+    /// controller refuses the same answers when it is called directly
+    /// (`every_saving_answer_is_named_once_and_refused_where_the_session_may_not_save`
+    /// in `ahma_tui::controller`).
+    #[test]
+    fn a_saving_answer_of_every_kind_is_refused_before_the_controller_is_asked() {
+        let (_dirs, mut session, link_id) = session_with_every_question(false);
+        let (mut frontend, _handles) = frontend_with_two_tabs();
+        for id in ["q", "w", link_id.as_str(), "op1"] {
+            read(&mut frontend, &mut session, TAB_A, id);
+        }
+        let saving = saving_answers(&link_id);
+        for wire in &saving {
+            assert_eq!(
+                may_give(&session.state, &to_intent(wire.clone())),
+                Err(IntentError::NotAllowed),
+                "{wire:?}"
+            );
+            for tab in [TAB_A, TAB_B] {
+                assert_eq!(
+                    frontend.intent(tab, wire.clone(), &mut session),
+                    Err(IntentError::NotAllowed),
+                    "{wire:?} from {tab:?}"
+                );
+            }
+        }
+        let state = &session.state;
+        assert_eq!(controller::save_step(state), None, "no step opened");
+        let scope = state.scope_grant.as_ref().expect("still asked");
+        assert!(scope.save_line_for.is_none() && !scope.show_detail);
+        assert!(!state.web_approval.as_ref().unwrap().confirm_always);
+        assert_eq!(state.link_ask.as_ref().unwrap().confirm, None);
+        assert!(!state.approval.as_ref().unwrap().confirm_always);
+
+        // An answer that saves nothing is still this session's to give.
+        assert_eq!(
+            may_give(&session.state, &to_intent(scope_answer(&session_answer()))),
+            Ok(())
+        );
+        // And the refusal is for what the session may do, not for the answer:
+        // the same answers pass here in a session that may save.
+        session.state.caps.persistent_answers = true;
+        for wire in saving {
+            assert_eq!(
+                may_give(&session.state, &to_intent(wire.clone())),
+                Ok(()),
+                "{wire:?}"
+            );
+        }
+    }
+
+    /// SPEC R-GUI.16: the tab that saves is the tab that was shown what the
+    /// answer writes, after the step opened, and a moment before. The first
+    /// press opens the step and saves nothing; a second press at once, as a
+    /// double-click makes, saves nothing; neither does one in the moment the
+    /// text is reported, nor one from a tab that read the question and never
+    /// showed the step.
+    #[test]
+    fn a_saved_answer_needs_this_tab_to_have_shown_its_text_for_the_delay() {
+        let (_dirs, mut session, _) = session_with_every_question(true);
+        let (mut frontend, _handles) = frontend_with_two_tabs();
+        let saving = scope_answer(&saving_answer());
+        read(&mut frontend, &mut session, TAB_A, "q");
+        read(&mut frontend, &mut session, TAB_B, "q");
+
+        // Reported before any answer was pressed: it is about no step.
+        line(&mut frontend, &mut session, TAB_A, "q", true);
+        assert!(frontend.tabs[&TAB_A].save_line_since.is_none());
+
+        assert_eq!(
+            frontend.intent(TAB_A, saving.clone(), &mut session),
+            Err(IntentError::NeedsConfirm),
+            "the first press opens the step"
+        );
+        assert!(controller::save_step(&session.state).is_some());
+        assert_eq!(
+            frontend.intent(TAB_A, saving.clone(), &mut session),
+            Err(IntentError::SaveLineNotRead),
+            "at once again, as a double-click does"
+        );
+
+        line(&mut frontend, &mut session, TAB_A, "q", true);
+        let told = |session: &Session| {
+            let gate = session.state.scope_grant.as_ref().expect("still asked");
+            gate.view.get().save_line_visible
+        };
+        assert!(told(&session), "the session has the report");
+        line_just_shown(&mut frontend, TAB_A);
+        assert_eq!(
+            frontend.intent(TAB_A, saving.clone(), &mut session),
+            Err(IntentError::SaveLineNotRead),
+            "shown this moment is not read yet"
+        );
+
+        line_read(&mut frontend, TAB_A);
+        assert_eq!(
+            frontend.intent(TAB_B, saving.clone(), &mut session),
+            Err(IntentError::SaveLineNotRead),
+            "B read the question and never showed the step's text"
+        );
+        assert!(session.state.scope_grant.is_some(), "nothing was saved");
+
+        assert_eq!(frontend.intent(TAB_A, saving, &mut session), Ok(()));
+        assert!(session.state.scope_grant.is_none(), "saved by the tab");
+    }
+
+    /// SPEC R-GUI.16: the same two steps save `always` for a web host, a
+    /// lasting answer to a link question and always-allow for a tool. A
+    /// report that the text left the screen takes the earlier one back, and
+    /// so does the question leaving the tab; another lasting answer opens its
+    /// own step, and what the tab showed for the first does not count for it.
+    #[test]
+    fn a_tab_that_showed_the_steps_text_saves_every_kind_of_answer() {
+        let (_dirs, mut session, link_id) = session_with_every_question(true);
+        session.state.scope_grant = None;
+        let (mut frontend, _handles) = frontend_with_two_tabs();
+        let not_read = Err(IntentError::SaveLineNotRead);
+        let opened = Err(IntentError::NeedsConfirm);
+
+        // A web host.
+        read(&mut frontend, &mut session, TAB_A, "w");
+        assert_eq!(frontend.intent(TAB_A, web_always(), &mut session), opened);
+        line(&mut frontend, &mut session, TAB_A, "w", true);
+        line_read(&mut frontend, TAB_A);
+        line(&mut frontend, &mut session, TAB_A, "w", false);
+        assert_eq!(
+            frontend.intent(TAB_A, web_always(), &mut session),
+            not_read,
+            "scrolled away again"
+        );
+        line(&mut frontend, &mut session, TAB_A, "w", true);
+        line_read(&mut frontend, TAB_A);
+        frontend.report(
+            TAB_A,
+            WireReport::GateHidden {
+                decision_id: "w".into(),
+            },
+            &mut session,
+        );
+        assert!(frontend.tabs[&TAB_A].save_line_since.is_none());
+        read(&mut frontend, &mut session, TAB_A, "w");
+        assert_eq!(
+            frontend.intent(TAB_A, web_always(), &mut session),
+            not_read,
+            "the question left the tab, and its step with it"
+        );
+        line(&mut frontend, &mut session, TAB_A, "w", true);
+        line_read(&mut frontend, TAB_A);
+        assert_eq!(frontend.intent(TAB_A, web_always(), &mut session), Ok(()));
+        assert!(session.state.web_approval.is_none(), "saved");
+
+        // A link: the step is for one answer.
+        let this_repo = || link_answer(&link_id, WireLinkAnswer::AlwaysSiteThisRepo);
+        let all_repos = || link_answer(&link_id, WireLinkAnswer::AlwaysSiteAllRepos);
+        read(&mut frontend, &mut session, TAB_A, &link_id);
+        assert_eq!(frontend.intent(TAB_A, this_repo(), &mut session), opened);
+        line(&mut frontend, &mut session, TAB_A, &link_id, true);
+        line_read(&mut frontend, TAB_A);
+        assert_eq!(
+            frontend.intent(TAB_A, all_repos(), &mut session),
+            opened,
+            "another lasting answer opens its own step"
+        );
+        assert!(
+            frontend.tabs[&TAB_A].save_line_since.is_none(),
+            "what was shown was the first answer's text"
+        );
+        assert_eq!(frontend.intent(TAB_A, all_repos(), &mut session), not_read);
+        assert!(session.state.link_ask.is_some(), "nothing was saved");
+        line(&mut frontend, &mut session, TAB_A, &link_id, true);
+        line_read(&mut frontend, TAB_A);
+        assert_eq!(frontend.intent(TAB_A, all_repos(), &mut session), Ok(()));
+        assert!(session.state.link_ask.is_none(), "saved");
+
+        // A tool, known by its operation's id.
+        read(&mut frontend, &mut session, TAB_A, "op1");
+        assert_eq!(frontend.intent(TAB_A, tool_always(), &mut session), opened);
+        assert_eq!(
+            frontend.intent(TAB_A, tool_always(), &mut session),
+            not_read
+        );
+        line(&mut frontend, &mut session, TAB_A, "op1", true);
+        line_read(&mut frontend, TAB_A);
+        assert_eq!(frontend.intent(TAB_A, tool_always(), &mut session), Ok(()));
+        assert!(session.state.approval.is_none(), "saved");
+        assert!(
+            session
+                .state
+                .log
+                .iter()
+                .any(|l| l.message.contains("Always allowing tool 'list_dir'")),
+            "the answer was written"
+        );
+    }
+
+    /// SPEC R-GUI.16: the session is told the step's text is on screen while
+    /// any tab shows it, so a tab that stops showing it does not take back
+    /// what another still shows; a tab that closes shows nothing; and a
+    /// question that takes the screen again has no step, so no tab's report
+    /// of one is kept.
+    #[test]
+    fn the_session_is_told_the_text_is_shown_while_any_tab_shows_it() {
+        let (_dirs, mut session, _) = session_with_every_question(true);
+        session.state.scope_grant = None;
+        let (mut frontend, _handles) = frontend_with_two_tabs();
+        read(&mut frontend, &mut session, TAB_A, "w");
+        read(&mut frontend, &mut session, TAB_B, "w");
+        assert_eq!(
+            frontend.intent(TAB_A, web_always(), &mut session),
+            Err(IntentError::NeedsConfirm)
+        );
+        let told = |session: &Session| {
+            let gate = session.state.web_approval.as_ref().expect("still asked");
+            gate.save_line_shown
+        };
+
+        line(&mut frontend, &mut session, TAB_A, "w", true);
+        line(&mut frontend, &mut session, TAB_B, "w", true);
+        assert!(told(&session));
+        line(&mut frontend, &mut session, TAB_B, "w", false);
+        assert!(told(&session), "A still shows it");
+        frontend
+            .handle_input(WebInput::TabClosed(TAB_A), &mut session)
+            .unwrap();
+        assert!(!told(&session), "nobody shows it now");
+
+        line(&mut frontend, &mut session, TAB_B, "w", true);
+        assert!(told(&session));
+        assert!(frontend.tabs[&TAB_B].save_line_since.is_some());
+        // The question takes the screen again: its step is gone.
+        let gate = session.state.web_approval.as_mut().unwrap();
+        gate.restart_arming(true);
+        frontend.flush(&session.state);
+        assert!(frontend.tabs[&TAB_B].save_line_since.is_none());
     }
 
     // ── a link a hooked command was refused ─────────────────────────────────
@@ -1426,5 +1978,45 @@ mod tests {
                 answer: ToolAnswer::Once
             }
         );
+        // An answer that is saved is the controller's saving answer.
+        assert_eq!(
+            to_intent(tool_always()),
+            Intent::AnswerToolApproval {
+                op_id: "op1".into(),
+                answer: ToolAnswer::Always
+            }
+        );
+        assert_eq!(
+            to_intent(web_always()),
+            Intent::AnswerWebApproval {
+                decision_id: "w".into(),
+                answer: WebAnswer::Always
+            }
+        );
+    }
+
+    /// A link answer is spelled on the wire as `LinkChoice::value` spells it,
+    /// and becomes the choice of that name: every answer a link question can
+    /// have but "this time", which nothing waits for (SPEC R-LINK.6).
+    #[test]
+    fn a_link_answer_on_the_wire_is_the_choice_of_that_name() {
+        for choice in LinkChoice::ALL {
+            let wire = serde_json::from_value::<WireIntent>(serde_json::json!({
+                "type": "answer_link_ask",
+                "decision_id": "l",
+                "answer": choice.value(),
+            }));
+            if choice == LinkChoice::Once {
+                assert!(wire.is_err(), "nothing waits for \"this time\"");
+                continue;
+            }
+            assert_eq!(
+                to_intent(wire.unwrap_or_else(|e| panic!("{}: {e}", choice.value()))),
+                Intent::AnswerLinkAsk {
+                    decision_id: "l".into(),
+                    choice
+                }
+            );
+        }
     }
 }

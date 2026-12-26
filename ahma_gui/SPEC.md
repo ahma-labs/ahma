@@ -71,23 +71,43 @@ Criteria in the root SPEC are cited by id, not restated.
   an address that is not plainly one is shown as `HTTP`. The labels (`summary`, `status`) are
   the server's; the page's own part is which groups are open and its filter (`tools.ts`).
 - **Gate safety (R-GUI.6, R-PERM.3.5)**: a grant waits until the tab reports the question
-  visible and focused and the arming delay has passed; a saving answer is not offered. A tool
-  approval is one of these questions, reported and held to its report by its operation's id.
+  visible and focused and the arming delay has passed. A tool approval is one of these
+  questions, reported and held to its report by its operation's id.
+- **A saving answer (R-GUI.9, R-GUI.16)**: it can be said on the wire (`dto::WireWebAnswer`,
+  `WireToolAnswer`, `WireLinkAnswer`, and a scope answer by its value), and whether it is taken
+  is decided twice. `frontend::may_give` refuses it for a session that may not save before the
+  controller is called, so no step opens and nothing of the session changes; the controller
+  refuses it again if it is reached. Both use `ahma_tui::controller::is_saving_answer`, so
+  they cannot disagree about which answers save. No session of this crate may save yet
+  (`policy::capabilities`, `policy::desktop_capabilities`), so every one is refused and shown
+  disabled. Where a session may, the first press opens a step: `project::gates` sends it
+  beside the question as `dto::GateConfirm` (the answer it is for, a heading, what the answer
+  writes and where, a warning, the label of the button that saves), every string the
+  session's and cleaned, and the page draws it under the answers with a button of its own
+  (`view/gate.ts`, `confirm.ts`) and composes none of it. The page reports when all of the
+  step is on screen in a visible, focused document, and when it stops being. `frontend.rs`
+  keeps that per tab (`TabEdge::save_line_since`) only for the step that is open and only
+  from a tab that shows the question, and takes the second press only from a tab whose report
+  is at least the arming delay old. It drops the record when the text leaves the screen, the
+  question leaves the tab, the tab closes, or the step closes or becomes another answer's.
 - **A hooked command's refused link (root R-LINK.6)**: the session reads it as the terminal
   does, and `project::gates` draws it as `Gate::Link` — behind a scope or web question, as in
   the terminal — with the question and guidance every surface shows, the line that nothing
   waits, and every answer the TUI offers in its order. Only deny and this site for this session
   are enabled (`HarnessLinkAsk::unsaved_choices`); each saving answer is shown disabled with the
-  `ahma permissions grant open-url` line that gives it. The page can send only those two
-  (`WireLinkAnswer`); the session answer counts only from a tab that has read the question
-  (R-GUI.6), and is the hook-side session grant, audited as `web` or `desktop` (R-GUI.7).
+  `ahma permissions grant open-url` line that gives it. The page can say every answer but
+  "this time" (`WireLinkAnswer`, spelled as `LinkChoice::value` spells them), and sends only
+  one the session marked as allowed; a saving one is refused as every saving answer is. The
+  session answer counts only from a tab that has read the question (R-GUI.6), and is the
+  hook-side session grant, audited as `web` or `desktop` (R-GUI.7).
 - **Its own audit name (R-GUI.7)**, **subscribes only while watched (R-GUI.8)**,
   **no host commands in a browser session (R-GUI.9)**.
 - **The window's own policy (R-DESK.4)**: `policy::capabilities_for(surface)` gives ahma's own
   window the host shell and the commands that save (`DESKTOP_COMMANDS`), and a browser session
   what it had. `surface_for(pairing)` makes a session the window's only on a linked server.
   `/connect` runs there and is refused in a browser session; `/setup llm` is refused in both,
-  with `/setup`. Saved answers are not the window's yet.
+  with `/setup`. Saved answers are not the window's yet: the step that shows what one writes
+  is built (R-GUI.16) and has not been checked by hand in the window.
 - **First-party page, committed build (R-GUI.10)**.
 - **Disclosure on every start (R-GUI.11)**.
 - **`ahma desktop` (R-DESK)**: `desktop.rs` holds the window (wry and tao, compiled for macOS
@@ -120,9 +140,14 @@ What follows is how this crate meets them.
   a header. A full snapshot on connect, then only the regions whose revision changed, and a
   `bye` event when the server stops.
 - `POST /api/intent`: one `WireIntent` (`dto.rs`, `deny_unknown_fields`) becomes a controller
-  `Intent`; the controller's refusal is returned as a typed error.
-- `POST /api/report`: what this tab showed (`GateVisible`, `GateHidden`), which is what starts
-  a grant's arming delay (R-GUI.6).
+  `Intent`. Taken, it answers 204. A refusal is returned as a typed error with a sentence the
+  page shows. The first press of a saving answer is neither (R-GUI.16): it answers 202 with no
+  body, nothing was saved, and the step it opened arrives as the changed `gates` region. A
+  press that would save before the tab has had the step's text on screen for the arming delay
+  is a refusal, 409 `save_line_not_read`.
+- `POST /api/report`: what this tab showed. `GateVisible` and `GateHidden` are what start and
+  end a grant's arming delay (R-GUI.6). `GateSaveLine` says whether all of an open step's text
+  is on screen, which is what the second press of a saving answer waits for (R-GUI.16).
 - `POST /api/files/list`, `POST /api/files/read`: a folder or a document of the workspace, for
   the tab that asked (R-GUI.14). The body is `{"path": [names]}`. The handler checks the names,
   hands the request to the session thread with a one-shot reply (`WebInput::Files`), and the
@@ -161,11 +186,12 @@ attached too (root SPEC R-HUB.6).
   without a socket and again over a real loopback socket (`listen.rs`); a route inventory test
   asserts every `/api` route but `/pair` answers 401 without a token.
 - **Page**: `npm test` (Node's built-in runner, no test dependency) covers the pure modules:
-  the SSE parser, the reducer, the formatters, the intent an answer sends (`answer.ts`), and
-  the rules of the `/` menu and of a dialog's keys (`slash.ts`, `dialog.ts`), the Tools
-  panel's filter (`tools.ts`), and the Files panel's steps, its late answers and the requests
-  it sends (`files.ts`, `api.ts` against a stubbed `fetch`), and the `@` list's rules and
-  the answer it takes (`mention.ts`).
+  the SSE parser, the reducer, the formatters, the intent an answer sends (`answer.ts`), which
+  step of a saving answer is drawn, whether it is wholly on screen and what the server is told
+  of it (`confirm.ts`), and the rules of the `/` menu and of a dialog's keys (`slash.ts`,
+  `dialog.ts`), the Tools panel's filter (`tools.ts`), and the Files panel's steps, its late
+  answers and the requests it sends (`files.ts`, `api.ts` against a stubbed `fetch`), and the
+  `@` list's rules and the answer it takes (`mention.ts`).
   The DOM layer has no automated test; no browser driver is a dependency (Out of Scope).
 - **Speed**: the server sends only changed regions; the page updates only regions whose
   revision advanced, batched per animation frame.

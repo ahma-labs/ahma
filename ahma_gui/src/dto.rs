@@ -6,6 +6,11 @@
 //! [`WireIntent`]s and [`WireReport`]s, an allow-list that is a strict subset of
 //! what the session can do and rejects what it does not know.
 //!
+//! An answer that is saved can be said here (SPEC R-GUI.16). Whether it is
+//! taken is not decided by the shape of the bytes: the page's server refuses
+//! one for a session that may not save (`frontend.rs`), and the controller
+//! refuses it again (R-GUI.9).
+//!
 //! The bytes are pinned by the tests in this module and by `tests/golden`: the
 //! page's hand-written types are checked against the same fixtures, so the two
 //! cannot drift apart silently.
@@ -408,6 +413,7 @@ pub enum Gate {
         sections: Vec<GateSection>,
         options: Vec<GateOption>,
         advice: Option<String>,
+        confirm: Option<GateConfirm>,
     },
     /// A web-egress question.
     Web {
@@ -416,6 +422,7 @@ pub enum Gate {
         url: String,
         tool: Option<String>,
         options: Vec<GateOption>,
+        confirm: Option<GateConfirm>,
     },
     /// A link a hooked command was refused (SPEC R-LINK.6), asked here before
     /// the harness dialog would: the question every surface shows.
@@ -432,6 +439,7 @@ pub enum Gate {
         /// again.
         note: String,
         options: Vec<GateOption>,
+        confirm: Option<GateConfirm>,
     },
     /// The chat's tool-approval gate.
     Tool {
@@ -440,7 +448,28 @@ pub enum Gate {
         description: String,
         note: Option<String>,
         options: Vec<GateOption>,
+        confirm: Option<GateConfirm>,
     },
+}
+
+/// The second step of a saving answer (SPEC R-GUI.16): what the answer writes
+/// and where, in the session's words (`ahma_tui::controller::save_step`).
+/// Present only after that answer was pressed once, in a session that may
+/// save. The page draws it under the answers and composes none of it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GateConfirm {
+    /// The [`GateOption::value`] the step is for. Saving sends that answer
+    /// again.
+    pub value: String,
+    /// What `text` is, as a title above it.
+    pub heading: String,
+    /// What the answer writes and where, as the terminal shows it. May hold
+    /// newlines.
+    pub text: String,
+    /// What to read before it: the any-site warning of a link question.
+    pub warning: Option<String>,
+    /// The label of the button that saves.
+    pub save_label: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -456,8 +485,8 @@ pub struct GateOption {
     pub label: String,
     /// Takes access rather than refusing it.
     pub granting: bool,
-    /// This session may give it. A saved answer is not offered here, and says
-    /// where it is (SPEC R-GUI.9).
+    /// This session may give it. A saved answer is not given in a session
+    /// that may not save, and says where it is (SPEC R-GUI.9).
     pub allowed: bool,
     pub hint: Option<String>,
 }
@@ -465,8 +494,10 @@ pub struct GateOption {
 // ── Page → server ────────────────────────────────────────────────────────────
 
 /// What the page may ask. A strict subset of [`ahma_tui::controller::Intent`]:
-/// no persistent answer, no host command and no setting is expressible, and a
-/// field the server does not know is refused rather than ignored.
+/// no host command and no setting is expressible, and a field the server does
+/// not know is refused rather than ignored. An answer that is saved is
+/// expressible (SPEC R-GUI.16); the session it is sent to decides whether it
+/// may be given (R-GUI.9).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireIntent {
@@ -534,31 +565,41 @@ pub enum WireIntent {
     },
 }
 
-/// `always` is not here: a saved answer is not this surface's to give.
+/// `always` is saved to settings: it is refused in a session that may not save
+/// (SPEC R-GUI.9), and where it may be given it takes a second step
+/// (R-GUI.16).
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WireWebAnswer {
     Deny,
     Once,
     Session,
+    Always,
 }
 
-/// The answers a hooked command's refused link takes here (SPEC R-LINK.6,
-/// R-GUI.9): no saving answer, and no "this time", since nothing waits on the
-/// command.
+/// The answers a hooked command's refused link takes (SPEC R-LINK.6), spelled
+/// as `links::policy::LinkChoice::value` spells them. There is no "this time",
+/// since nothing waits on the command. The four lasting answers are held to
+/// the same rules as `always` in [`WireWebAnswer`].
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum WireLinkAnswer {
     Deny,
     Session,
+    AlwaysSiteThisRepo,
+    AlwaysSiteAllRepos,
+    AlwaysDomainThisRepo,
+    #[serde(rename = "always-any-site-this-repo")]
+    AlwaysAnyThisRepo,
 }
 
-/// `always` is not here either, as for [`WireWebAnswer`].
+/// `always` is saved, as for [`WireWebAnswer`].
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WireToolAnswer {
     Reject,
     Once,
+    Always,
 }
 
 /// What a tab asks to see of the workspace's files (SPEC R-GUI.14): the
@@ -635,7 +676,8 @@ pub enum WireReport {
     GateVisible { decision_id: String },
     /// The tab can no longer be read: hidden, blurred or the question went.
     GateHidden { decision_id: String },
-    /// Whether the whole "if you choose always" line is on screen.
+    /// Whether the text of the open step of a saving answer is wholly on
+    /// screen, in a visible, focused document (SPEC R-GUI.16).
     GateSaveLine { decision_id: String, visible: bool },
 }
 
@@ -645,8 +687,7 @@ mod tests {
     use serde_json::json;
 
     /// The bytes of what the page sends are fixed, and anything else is
-    /// refused: an unknown intent, an extra field, and above all a persistent
-    /// answer, which the page has no way to say.
+    /// refused: an unknown intent, an extra field, an answer no question has.
     #[test]
     fn the_page_can_say_only_what_the_allow_list_names() {
         let ok = |v: serde_json::Value| serde_json::from_value::<WireIntent>(v);
@@ -707,8 +748,8 @@ mod tests {
             json!({"type": "close_dialog"}),
             json!({"type": "close_dialog", "id": "help", "save": true}),
             json!({"type": "choose_in_dialog", "id": "model", "index": 0}),
-            json!({"type": "answer_web_approval", "decision_id": "d", "answer": "always"}),
-            json!({"type": "answer_tool_approval", "op_id": "o", "answer": "always"}),
+            json!({"type": "answer_web_approval", "decision_id": "d", "answer": "forever"}),
+            json!({"type": "answer_tool_approval", "op_id": "o", "answer": "session"}),
             json!({"type": "run_host_command", "command": "id"}),
             json!({"type": "submit", "text": "x", "persist": true}),
             json!({"type": "cancel_turn", "extra": 1}),
@@ -719,15 +760,60 @@ mod tests {
         }
     }
 
-    /// SPEC R-LINK.6, R-GUI.9: the answer to a hooked command's refused link
-    /// is deny or this site for this session. "This time" is not one — nothing
-    /// waits on the command — and no saving answer can be said at all.
+    /// SPEC R-GUI.16: an answer that is saved can be said, in the one spelling
+    /// its question has, and nothing rides along with it: there is no field
+    /// that says "confirmed". Saving is the same answer sent a second time.
+    /// Whether either is taken is the session's to decide (R-GUI.9), not the
+    /// shape of the bytes.
     #[test]
-    fn a_link_answer_is_deny_or_this_site_for_this_session() {
+    fn a_saved_answer_can_be_said_and_carries_nothing_else() {
+        let ok = |v: serde_json::Value| serde_json::from_value::<WireIntent>(v);
+        assert_eq!(
+            ok(json!({"type": "answer_web_approval", "decision_id": "d", "answer": "always"}))
+                .unwrap(),
+            WireIntent::AnswerWebApproval {
+                decision_id: "d".into(),
+                answer: WireWebAnswer::Always
+            }
+        );
+        assert_eq!(
+            ok(json!({"type": "answer_tool_approval", "op_id": "o", "answer": "always"})).unwrap(),
+            WireIntent::AnswerToolApproval {
+                op_id: "o".into(),
+                answer: WireToolAnswer::Always
+            }
+        );
+        for refused in [
+            json!({"type": "answer_web_approval", "decision_id": "d", "answer": "Always"}),
+            json!({"type": "answer_web_approval", "decision_id": "d", "answer": "always", "confirmed": true}),
+            json!({"type": "answer_tool_approval", "op_id": "o", "answer": "always", "confirmed": true}),
+            json!({"type": "answer_scope_grant", "decision_id": "d", "option": "read-write", "confirmed": true}),
+        ] {
+            assert!(ok(refused.clone()).is_err(), "{refused} must be refused");
+        }
+    }
+
+    /// SPEC R-LINK.6: the answer to a hooked command's refused link is deny,
+    /// this site for this session, or one of the four lasting answers, each
+    /// spelled as `LinkChoice::value` spells it. "This time" is not one, since
+    /// nothing waits on the command, and a value an older build sent with
+    /// another meaning is not one either.
+    #[test]
+    fn a_link_answer_is_one_the_question_has_in_its_one_spelling() {
         let ok = |v: serde_json::Value| serde_json::from_value::<WireIntent>(v);
         for (raw, answer) in [
             ("deny", WireLinkAnswer::Deny),
             ("session", WireLinkAnswer::Session),
+            ("always-site-this-repo", WireLinkAnswer::AlwaysSiteThisRepo),
+            ("always-site-all-repos", WireLinkAnswer::AlwaysSiteAllRepos),
+            (
+                "always-domain-this-repo",
+                WireLinkAnswer::AlwaysDomainThisRepo,
+            ),
+            (
+                "always-any-site-this-repo",
+                WireLinkAnswer::AlwaysAnyThisRepo,
+            ),
         ] {
             assert_eq!(
                 ok(json!({"type": "answer_link_ask", "decision_id": "l", "answer": raw})).unwrap(),
@@ -739,12 +825,11 @@ mod tests {
         }
         for refused in [
             "once",
+            "always",
             "always-site",
-            "always-site-this-repo",
-            "always-site-all-repos",
             "always-any-site",
-            "always-domain-this-repo",
-            "always-any-site-this-repo",
+            "always-any-this-repo",
+            "always_site_this_repo",
         ] {
             assert!(
                 ok(json!({"type": "answer_link_ask", "decision_id": "l", "answer": refused}))
@@ -755,6 +840,41 @@ mod tests {
         assert!(
             ok(json!({"type": "answer_link_ask", "decision_id": "l", "answer": "deny", "x": 1}))
                 .is_err()
+        );
+    }
+
+    /// SPEC R-GUI.16: the step of a saving answer is data beside the answers.
+    /// A question with none says so with a null and never leaves the field
+    /// out: the page reads it on every question.
+    #[test]
+    fn a_questions_step_is_sent_beside_its_answers() {
+        let gate = |confirm| Gate::Tool {
+            op_id: "o".into(),
+            tool: "list_dir".into(),
+            description: "list the folder".into(),
+            note: None,
+            options: vec![],
+            confirm,
+        };
+        let none = serde_json::to_value(gate(None)).unwrap();
+        assert_eq!(none.get("confirm"), Some(&json!(null)));
+        let step = serde_json::to_value(gate(Some(GateConfirm {
+            value: "always".into(),
+            heading: "The same answer again".into(),
+            text: "always allows `list_dir`".into(),
+            warning: None,
+            save_label: "Save: Always allow this tool".into(),
+        })))
+        .unwrap();
+        assert_eq!(
+            step.get("confirm"),
+            Some(&json!({
+                "value": "always",
+                "heading": "The same answer again",
+                "text": "always allows `list_dir`",
+                "warning": null,
+                "save_label": "Save: Always allow this tool"
+            }))
         );
     }
 

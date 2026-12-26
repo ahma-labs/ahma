@@ -2,7 +2,12 @@
 // refuses, show its own words. The page never retries and never reads the code.
 import { ApiError, postIntent } from "./api.js";
 import { notify } from "./view/toast.js";
-/** Resolves true when the server accepted the intent (204). */
+/**
+ * Resolves true when the server did not refuse the intent: it was taken (204),
+ * or it was the first press of an answer that is saved (202, SPEC R-GUI.16),
+ * which saves nothing and has nothing to say. The step it opened arrives as the
+ * changed question.
+ */
 export async function send(intent) {
     try {
         await postIntent(intent);

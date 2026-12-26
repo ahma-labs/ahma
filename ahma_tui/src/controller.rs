@@ -32,6 +32,13 @@ pub enum WebAnswer {
     Always,
 }
 
+impl WebAnswer {
+    /// Whether this answer writes a setting ([`is_saving_answer`]).
+    pub fn saves(self) -> bool {
+        self == Self::Always
+    }
+}
+
 /// An answer to the chat's tool-approval gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolAnswer {
@@ -39,6 +46,13 @@ pub enum ToolAnswer {
     Once,
     /// Always allow this tool: persisted.
     Always,
+}
+
+impl ToolAnswer {
+    /// Whether this answer writes a setting ([`is_saving_answer`]).
+    pub fn saves(self) -> bool {
+        self == Self::Always
+    }
 }
 
 /// What a human asked a session to do.
@@ -489,6 +503,72 @@ pub fn save_step(state: &AppState) -> Option<SaveStep> {
     })
 }
 
+/// Whether a sandbox-scope answer is saved to settings: `always` or a 24-hour
+/// lease. `Deny.tier()` is the catch-all `Always`, which a deny is not: it
+/// saves nothing.
+fn scope_answer_saves(decision: GrantDecision) -> bool {
+    decision != GrantDecision::Deny && decision.tier().is_persistent()
+}
+
+/// Whether `choice` is a lasting answer to the link question `gate` asks: one
+/// with a line to write.
+fn link_answer_saves(gate: &crate::state::LinkAskGate, choice: LinkChoice) -> bool {
+    gate.ask.save_line(choice).is_some()
+}
+
+/// Whether `intent` is a saving answer: an answer to a question this session
+/// is asking, one that question offers, that writes settings when it is taken
+/// (R-GUI.9, R-GUI.16). `always` or a 24-hour lease for a folder, `always` for
+/// a web host, a lasting answer to a link question, always-allow for a tool.
+///
+/// False for an answer to a question that is not asked, and for one the
+/// question does not offer: [`apply`] refuses those as stale or not offered,
+/// before it asks what the session may do.
+///
+/// Which answers save is decided here and nowhere else. Every `answer_*` below
+/// refuses by the same per-question rules in a session that may not save, and a
+/// surface's own server side may refuse by this function before it calls
+/// [`apply`], so the two cannot disagree.
+pub fn is_saving_answer(state: &AppState, intent: &Intent) -> bool {
+    match intent {
+        Intent::AnswerScopeGrant {
+            decision_id,
+            option,
+        } => state
+            .scope_grant
+            .as_ref()
+            .filter(|g| g.decision_id == *decision_id)
+            .and_then(|g| {
+                ahma_common::grant_prompt::options_for(g.request.reason)
+                    .into_iter()
+                    .find(|o| o.value == option.as_str())
+            })
+            .is_some_and(|o| scope_answer_saves(o.decision)),
+        Intent::AnswerWebApproval {
+            decision_id,
+            answer,
+        } => {
+            answer.saves()
+                && state
+                    .web_approval
+                    .as_ref()
+                    .is_some_and(|g| g.decision_id == *decision_id)
+        }
+        Intent::AnswerLinkAsk {
+            decision_id,
+            choice,
+        } => state
+            .link_ask
+            .as_ref()
+            .filter(|g| g.decision_id == *decision_id)
+            .is_some_and(|g| g.choices.contains(choice) && link_answer_saves(g, *choice)),
+        Intent::AnswerToolApproval { op_id, answer } => {
+            answer.saves() && state.approval.as_ref().is_some_and(|g| g.op_id == *op_id)
+        }
+        _ => false,
+    }
+}
+
 /// Answer the sandbox-scope question `decision_id` with the option whose value
 /// is `option`.
 ///
@@ -514,10 +594,9 @@ pub fn answer_scope_grant(
     else {
         return Err(Refused::NotOffered);
     };
+    // A deny saves nothing and never waits.
     let granting = chosen.decision != GrantDecision::Deny;
-    // `Deny.tier()` is the catch-all `Always`, which a deny is not: it saves
-    // nothing and never waits.
-    let saving = granting && chosen.decision.tier().is_persistent();
+    let saving = scope_answer_saves(chosen.decision);
     // What this session may do comes first, so it learns nothing about timing
     // from an answer it could not give.
     if saving && !state.caps.persistent_answers {
@@ -560,7 +639,7 @@ pub fn answer_web_approval(
         crate::app::resolve_web_approval(state, WebApprovalDecision::Deny);
         return Ok(());
     }
-    if answer == WebAnswer::Always && !state.caps.persistent_answers {
+    if answer.saves() && !state.caps.persistent_answers {
         return Err(Refused::NotAllowed);
     }
     if !gate.armed() {
@@ -621,7 +700,7 @@ pub fn answer_link_ask(
         crate::app::resolve_link_ask(state, choice);
         return Ok(());
     }
-    let saving = gate.ask.save_line(choice).is_some();
+    let saving = link_answer_saves(gate, choice);
     if saving && !state.caps.persistent_answers {
         return Err(Refused::NotAllowed);
     }
@@ -665,7 +744,7 @@ pub fn answer_tool_approval(
         crate::app::resolve_approval(state, false);
         return Ok(());
     }
-    if answer == ToolAnswer::Always && !state.caps.persistent_answers {
+    if answer.saves() && !state.caps.persistent_answers {
         return Err(Refused::NotAllowed);
     }
     // Typed ahead, not read: it answers nothing.
@@ -2373,5 +2452,103 @@ mod tests {
         );
         assert!(state.approval.is_none());
         assert!(saved(workspace.path()), "the second press saved it");
+    }
+
+    /// Root R-GUI.9, R-GUI.16: which answers save is said once
+    /// ([`is_saving_answer`]), for every kind of question, and each of them is
+    /// refused when it is given to a session that may not save: nothing is
+    /// taken and no step opens. An answer that saves nothing is not one, nor
+    /// is an answer the question does not offer, nor one to a question that
+    /// is not asked.
+    #[test]
+    fn every_saving_answer_is_named_once_and_refused_where_the_session_may_not_save() {
+        let mut state = state(gui_caps());
+        ask(&mut state, "q");
+        web_gate(&mut state, "w");
+        let link_id = link_gate(&mut state, "github.com", false);
+        tool_gate(&mut state, true);
+
+        let scope_answer = |option: &str| Intent::AnswerScopeGrant {
+            decision_id: "q".into(),
+            option: option.into(),
+        };
+        let web_answer = |answer: WebAnswer| Intent::AnswerWebApproval {
+            decision_id: "w".into(),
+            answer,
+        };
+        let link_answer = |choice: LinkChoice| Intent::AnswerLinkAsk {
+            decision_id: link_id.clone(),
+            choice,
+        };
+        let tool_answer = |answer: ToolAnswer| Intent::AnswerToolApproval {
+            op_id: "op1".into(),
+            answer,
+        };
+
+        let mut saving: Vec<Intent> = options_for(GrantReason::StderrHeuristic)
+            .into_iter()
+            .filter(|o| o.decision != GrantDecision::Deny && o.decision.tier().is_persistent())
+            .map(|o| scope_answer(o.value))
+            .collect();
+        assert!(
+            saving.len() >= 2,
+            "the question offers always and a 24-hour lease"
+        );
+        saving.push(web_answer(WebAnswer::Always));
+        saving.extend(
+            [
+                LinkChoice::AlwaysSiteThisRepo,
+                LinkChoice::AlwaysSiteAllRepos,
+                LinkChoice::AlwaysDomainThisRepo,
+                LinkChoice::AlwaysAnyThisRepo,
+            ]
+            .map(&link_answer),
+        );
+        saving.push(tool_answer(ToolAnswer::Always));
+        for intent in saving {
+            assert!(is_saving_answer(&state, &intent), "{intent:?}");
+            assert_eq!(
+                apply(&mut state, intent.clone()),
+                Err(Refused::NotAllowed),
+                "{intent:?}"
+            );
+        }
+        assert_eq!(save_step(&state), None, "no step was opened");
+        assert_eq!(state.scope_grant.as_ref().unwrap().save_line_for, None);
+        assert!(!state.web_approval.as_ref().unwrap().confirm_always);
+        assert_eq!(state.link_ask.as_ref().unwrap().confirm, None);
+        assert!(!state.approval.as_ref().unwrap().confirm_always);
+
+        let not_saving = [
+            scope_answer("deny"),
+            scope_answer(&option(false)),
+            web_answer(WebAnswer::Deny),
+            web_answer(WebAnswer::Once),
+            web_answer(WebAnswer::Session),
+            link_answer(LinkChoice::Deny),
+            link_answer(LinkChoice::Session),
+            tool_answer(ToolAnswer::Reject),
+            tool_answer(ToolAnswer::Once),
+            // Not offered: refused for that, before what the session may do.
+            scope_answer("read-write-forever"),
+            link_answer(LinkChoice::Once),
+            // Not asked: stale.
+            Intent::AnswerScopeGrant {
+                decision_id: "ghost".into(),
+                option: option(true),
+            },
+            Intent::AnswerWebApproval {
+                decision_id: "ghost".into(),
+                answer: WebAnswer::Always,
+            },
+            Intent::AnswerToolApproval {
+                op_id: "ghost".into(),
+                answer: ToolAnswer::Always,
+            },
+            Intent::CancelTurn,
+        ];
+        for intent in not_saving {
+            assert!(!is_saving_answer(&state, &intent), "{intent:?}");
+        }
     }
 }

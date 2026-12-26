@@ -579,8 +579,37 @@ fn option(
 const SAVED_HERE: &str =
     "A saved answer is made in `ahma tui`; this one lasts as long as the session.";
 
+/// What the button that saves says before the answer's own label (SPEC
+/// R-GUI.16).
+const SAVE_PREFIX: &str = "Save: ";
+
+/// The step of the saving answer that was pressed once on the question `id`,
+/// as the page is sent it (SPEC R-GUI.16), or `None`.
+///
+/// Whether a step is open, which answer it is for and what it says are the
+/// controller's ([`ahma_tui::controller::save_step`]). This adds the label of
+/// the button that saves, from the answer's own label, and cleans every string
+/// like any other the page is sent. A step for an answer the question does not
+/// list, or one this session may not give, is not sent: there would be no
+/// answer for its button to send.
+fn confirm(state: &AppState, id: &str, options: &[GateOption]) -> Option<GateConfirm> {
+    let step = ahma_tui::controller::save_step(state).filter(|step| step.id == id)?;
+    let answer = options
+        .iter()
+        .find(|o| o.value == step.value && o.granting && o.allowed)?;
+    Some(GateConfirm {
+        value: answer.value.clone(),
+        heading: clean(&step.heading),
+        text: clean(&step.text),
+        warning: step.warning.as_deref().map(clean),
+        save_label: format!("{SAVE_PREFIX}{}", answer.label),
+    })
+}
+
 /// The question a human is being asked, with every answer it offers and whether
-/// this session may give it. What is not offered here says where it is.
+/// this session may give it. What is not offered here says where it is. With a
+/// saving answer pressed once, the question carries that answer's step
+/// (`confirm`).
 pub fn gates(state: &AppState) -> Gates {
     use ahma_common::scope_grant::GrantDecision;
 
@@ -596,6 +625,22 @@ pub fn gates(state: &AppState) -> Gates {
     let top = if let Some(gate) = &state.scope_grant {
         // The body the terminal draws, settings section included (R-PERM.3.4).
         let body = gate.prompt_body();
+        let options: Vec<GateOption> = body
+            .options
+            .iter()
+            .map(|o| {
+                let granting = o.decision != GrantDecision::Deny;
+                let saving = granting && o.decision.tier().is_persistent();
+                option(
+                    o.value,
+                    &o.label,
+                    granting,
+                    !saving || persistent,
+                    (saving && !persistent).then_some(SAVED_HERE),
+                )
+            })
+            .collect();
+        let confirm = confirm(state, &gate.decision_id, &options);
         Some(Gate::Scope {
             decision_id: clean(&gate.decision_id),
             title: clean(&body.title),
@@ -607,57 +652,43 @@ pub fn gates(state: &AppState) -> Gates {
                     body: clean(&s.body),
                 })
                 .collect(),
-            options: body
-                .options
-                .iter()
-                .map(|o| {
-                    let granting = o.decision != GrantDecision::Deny;
-                    let saving = granting && o.decision.tier().is_persistent();
-                    option(
-                        o.value,
-                        &o.label,
-                        granting,
-                        !saving || persistent,
-                        (saving && !persistent).then_some(SAVED_HERE),
-                    )
-                })
-                .collect(),
+            options,
             advice: gate.advice.as_ref().map(|a| clean(&a.line())),
+            confirm,
         })
     } else if let Some(gate) = &state.web_approval {
+        let options = vec![
+            option("deny", "Deny (default)", false, true, None),
+            option("once", "Allow this request only", true, true, None),
+            option(
+                "session",
+                "Allow this host for the session",
+                true,
+                true,
+                None,
+            ),
+            option(
+                "always",
+                "Always allow this host",
+                true,
+                persistent,
+                (!persistent).then_some(SAVED_HERE),
+            ),
+        ];
+        let confirm = confirm(state, &gate.decision_id, &options);
         Some(Gate::Web {
             decision_id: clean(&gate.decision_id),
             domain: clean(&gate.domain),
             url: clean(&truncate(&gate.url, 256)),
             tool: gate.tool.as_deref().map(clean),
-            options: vec![
-                option("deny", "Deny (default)", false, true, None),
-                option("once", "Allow this request only", true, true, None),
-                option(
-                    "session",
-                    "Allow this host for the session",
-                    true,
-                    true,
-                    None,
-                ),
-                option(
-                    "always",
-                    "Always allow this host",
-                    true,
-                    persistent,
-                    (!persistent).then_some(SAVED_HERE),
-                ),
-            ],
+            options,
+            confirm,
         })
     } else if let Some(gate) = &state.link_ask {
-        Some(link(gate, persistent))
+        Some(link(state, gate, persistent))
     } else {
-        state.approval.as_ref().map(|gate| Gate::Tool {
-            op_id: clean(&gate.op_id),
-            tool: clean(&gate.tool),
-            description: clean(&gate.description),
-            note: gate.note.as_deref().map(clean),
-            options: vec![
+        state.approval.as_ref().map(|gate| {
+            let options = vec![
                 option("reject", "Reject (default)", false, true, None),
                 option("once", "Approve this call", true, true, None),
                 option(
@@ -667,7 +698,16 @@ pub fn gates(state: &AppState) -> Gates {
                     persistent,
                     (!persistent).then_some(SAVED_HERE),
                 ),
-            ],
+            ];
+            let confirm = confirm(state, &gate.op_id, &options);
+            Gate::Tool {
+                op_id: clean(&gate.op_id),
+                tool: clean(&gate.tool),
+                description: clean(&gate.description),
+                note: gate.note.as_deref().map(clean),
+                options,
+                confirm,
+            }
         })
     };
     Gates { waiting, top }
@@ -679,12 +719,12 @@ pub fn gates(state: &AppState) -> Gates {
 /// `HarnessLinkAsk::unsaved_choices` names — deny and this site for this
 /// session — and each other one says where it is given: the TUI, or the grant
 /// line a human runs.
-fn link(gate: &ahma_tui::state::LinkAskGate, persistent: bool) -> Gate {
+fn link(state: &AppState, gate: &ahma_tui::state::LinkAskGate, persistent: bool) -> Gate {
     use ahma_tui::controller::LinkChoice;
     let ask = &gate.ask;
     let question = ask.question();
     let unsaved = ask.unsaved_choices();
-    let options = gate
+    let options: Vec<GateOption> = gate
         .choices
         .iter()
         .map(|&choice| {
@@ -715,6 +755,7 @@ fn link(gate: &ahma_tui::state::LinkAskGate, persistent: bool) -> Gate {
             }
         })
         .collect();
+    let confirm = confirm(state, &gate.decision_id, &options);
     Gate::Link {
         decision_id: clean(&gate.decision_id),
         site: clean(&ask.refusal.host.to_ascii_lowercase()),
@@ -722,6 +763,7 @@ fn link(gate: &ahma_tui::state::LinkAskGate, persistent: bool) -> Gate {
         text: clean(&question.text()),
         note: ahma_tui::harness_asks::LINK_NOT_PAUSED.to_string(),
         options,
+        confirm,
     }
 }
 
@@ -2452,10 +2494,12 @@ mod tests {
             text,
             note,
             options,
+            confirm,
         }) = g.top
         else {
             panic!("a link question: {:?}", g.top)
         };
+        assert_eq!(confirm, None, "no saving answer was pressed");
         let ask = &gui.link_ask.as_ref().unwrap().ask;
         assert_eq!(decision_id, ask.decision_id());
         assert_eq!(site, "github.com");
@@ -2585,6 +2629,300 @@ mod tests {
                 assert!(hint.contains("--and-subdomains --workspace"), "{hint}");
             }
         }
+    }
+
+    // ── the step of a saving answer ──────────────────────────────────────────
+
+    /// A session that reports what it shows and may save. No session of this
+    /// crate is one yet (SPEC R-GUI.16): the step is drawn for the first that
+    /// is.
+    fn window_state() -> AppState {
+        let mut window = gui_state();
+        window.caps.persistent_answers = true;
+        window
+    }
+
+    /// Long enough ago for a question shown then to have been read.
+    fn long_ago() -> std::time::Instant {
+        std::time::Instant::now() - ahma_tui::state::GRANT_ARMING_DELAY * 2
+    }
+
+    /// A web question about `domain`, shown and read.
+    fn web_question(state: &mut AppState, domain: &str) {
+        let mut gate = ahma_tui::state::WebApprovalGate::from_request(
+            ahma_common::web_approval::WebApprovalRequest {
+                decision_id: "w".into(),
+                domain: domain.into(),
+                url: format!("https://{domain}/x"),
+                tool: Some("fetch_webpage".into()),
+            },
+        );
+        gate.shown_at = long_ago();
+        state.web_approval = Some(gate);
+    }
+
+    /// SPEC R-GUI.16: the step is the controller's, sent as data: which answer
+    /// was pressed once and the terminal's own words for what it writes, with
+    /// the label of the button that saves. With no answer pressed there is
+    /// none, and a session that may not save never has one.
+    #[test]
+    fn a_question_carries_the_step_of_the_saving_answer_pressed_once() {
+        use ahma_tui::controller::{self, Refused, WebAnswer};
+        let mut window = window_state();
+        web_question(&mut window, "example.com");
+        let Some(Gate::Web {
+            confirm, options, ..
+        }) = gates(&window).top
+        else {
+            panic!("a web question")
+        };
+        assert_eq!(confirm, None, "nothing was pressed");
+        assert!(options.iter().all(|o| o.allowed), "this session may save");
+
+        assert_eq!(
+            controller::answer_web_approval(&mut window, "w", WebAnswer::Always),
+            Err(Refused::NeedsConfirmation)
+        );
+        let Some(Gate::Web {
+            confirm: Some(step),
+            ..
+        }) = gates(&window).top
+        else {
+            panic!("the step of the answer pressed")
+        };
+        let said = controller::save_step(&window).expect("the controller's step");
+        assert!(
+            said.text.contains("\"example.com\"")
+                && said.text.contains("[web].always_allow")
+                && said.text.contains("~/.ahma/settings.toml"),
+            "{}",
+            said.text
+        );
+        assert_eq!(
+            step,
+            GateConfirm {
+                value: "always".into(),
+                heading: said.heading.clone(),
+                text: said.text.clone(),
+                warning: None,
+                save_label: "Save: Always allow this host".into(),
+            }
+        );
+
+        let mut browser = gui_state();
+        web_question(&mut browser, "example.com");
+        assert_eq!(
+            controller::answer_web_approval(&mut browser, "w", WebAnswer::Always),
+            Err(Refused::NotAllowed)
+        );
+        let Some(Gate::Web {
+            confirm, options, ..
+        }) = gates(&browser).top
+        else {
+            panic!("a web question")
+        };
+        assert_eq!(confirm, None, "refused, so no step opened");
+        assert!(
+            options
+                .last()
+                .is_some_and(|o| !o.allowed && o.hint.is_some())
+        );
+        // Were a step open in its state all the same, it is not sent: there
+        // is no answer here for its button to send.
+        browser.web_approval.as_mut().unwrap().confirm_always = true;
+        assert!(controller::save_step(&browser).is_some());
+        let Some(Gate::Web { confirm, .. }) = gates(&browser).top else {
+            panic!("a web question")
+        };
+        assert_eq!(confirm, None);
+    }
+
+    /// SPEC R-GUI.16: every kind of question carries the step of its own
+    /// saving answer, and only the question on top has one. A link question's
+    /// step has the any-site warning for that answer and no other; a scope
+    /// question's is the settings section holding the row that answer writes.
+    #[test]
+    fn every_kind_of_question_carries_its_own_step() {
+        use ahma_tui::controller::{self, LinkChoice, ToolAnswer};
+        fn label_of(options: &[GateOption], value: &str) -> String {
+            let option = options.iter().find(|o| o.value == value);
+            option.expect("the step's answer is listed").label.clone()
+        }
+
+        let mut window = window_state();
+        let mut tool = ahma_tui::state::ApprovalGate::new("op1", "list_dir", "list the folder");
+        tool.shown_at = long_ago();
+        window.approval = Some(tool);
+        let _ = controller::answer_tool_approval(&mut window, "op1", ToolAnswer::Always);
+        let Some(Gate::Tool {
+            confirm: Some(step),
+            ..
+        }) = gates(&window).top
+        else {
+            panic!("a tool approval's step")
+        };
+        assert_eq!(step.value, "always");
+        assert_eq!(step.save_label, "Save: Always allow this tool");
+        assert!(
+            step.text.contains("`list_dir`") && step.text.contains("~/.ahma/settings.toml"),
+            "{}",
+            step.text
+        );
+        assert_eq!(step.warning, None);
+
+        // A link question on top of it: the step underneath is not its own.
+        let mut asked = link_gate("github.com", false);
+        asked.awaiting_presentation = false;
+        asked.shown_at = long_ago();
+        let id = asked.decision_id.clone();
+        window.link_ask = Some(asked);
+        let Some(Gate::Link { confirm, .. }) = gates(&window).top else {
+            panic!("a link question")
+        };
+        assert_eq!(confirm, None, "the question on top has no step");
+        let _ = controller::answer_link_ask(&mut window, &id, LinkChoice::AlwaysAnyThisRepo);
+        let Some(Gate::Link {
+            confirm: Some(step),
+            options,
+            ..
+        }) = gates(&window).top
+        else {
+            panic!("a link question's step")
+        };
+        assert_eq!(step.value, link_values::ALWAYS_ANY_THIS_REPO);
+        assert_eq!(
+            step.warning.as_deref(),
+            Some(ahma_common::open_url::ANY_SITE_WARNING)
+        );
+        assert_eq!(
+            step.save_label,
+            format!("Save: {}", label_of(&options, &step.value))
+        );
+        let _ = controller::answer_link_ask(&mut window, &id, LinkChoice::AlwaysSiteThisRepo);
+        let Some(Gate::Link {
+            confirm: Some(step),
+            ..
+        }) = gates(&window).top
+        else {
+            panic!("the other answer's step")
+        };
+        assert_eq!(step.value, link_values::ALWAYS_SITE_THIS_REPO);
+        assert_eq!(step.warning, None);
+        assert!(step.text.contains("\"github.com\""), "{}", step.text);
+
+        // A scope question on top of them all.
+        scope_gate(&mut window);
+        let scope = window.scope_grant.as_mut().unwrap();
+        scope.awaiting_presentation = false;
+        scope.shown_at = long_ago();
+        let Some(Gate::Scope { confirm, .. }) = gates(&window).top else {
+            panic!("a scope question")
+        };
+        assert_eq!(confirm, None, "the question on top has no step");
+        let _ = controller::answer_scope_grant(&mut window, "q", "read-write-24h");
+        let Some(Gate::Scope {
+            confirm: Some(step),
+            options,
+            ..
+        }) = gates(&window).top
+        else {
+            panic!("a scope question's step")
+        };
+        assert_eq!(step.value, "read-write-24h");
+        assert_eq!(step.heading, ahma_common::grant_prompt::SAVE_HEADING);
+        assert!(
+            step.text.contains("access = \"rw\"\n") && step.text.contains("\nexpires_at = "),
+            "{}",
+            step.text
+        );
+        assert_eq!(
+            step.save_label,
+            format!("Save: {}", label_of(&options, "read-write-24h"))
+        );
+    }
+
+    /// SPEC R-GUI.5: what a step shows is cleaned like everything else the
+    /// page is sent. A host name cannot put a right-to-left override into the
+    /// line a human is asked to save.
+    #[test]
+    fn a_steps_text_is_cleaned() {
+        use ahma_tui::controller::{self, WebAnswer};
+        let mut window = window_state();
+        web_question(&mut window, "exa\u{202E}mple.com");
+        let _ = controller::answer_web_approval(&mut window, "w", WebAnswer::Always);
+        let Some(Gate::Web {
+            confirm: Some(step),
+            ..
+        }) = gates(&window).top
+        else {
+            panic!("a step")
+        };
+        assert!(!step.text.contains('\u{202E}'), "{:?}", step.text);
+        assert!(step.text.contains("exa\\u{202E}mple.com"), "{}", step.text);
+    }
+
+    /// SPEC R-GUI.9: in a session that may not save, the answers shown as not
+    /// its to give are exactly the ones the controller calls saving
+    /// (`controller::is_saving_answer`), which is what the page's server
+    /// refuses by. Each is spelled so that the page can say it: what refuses
+    /// it is the session, not the shape of the bytes.
+    #[test]
+    fn the_answers_marked_not_given_here_are_exactly_the_ones_that_save() {
+        use serde_json::json;
+        /// Check every answer of the question on top; returns how many save.
+        fn check(state: &AppState) -> usize {
+            let top = gates(state).top.expect("a question is asked");
+            let sent = serde_json::to_value(&top).unwrap();
+            let kind = sent["kind"].as_str().unwrap().to_string();
+            let id = sent
+                .get("decision_id")
+                .or_else(|| sent.get("op_id"))
+                .and_then(|id| id.as_str())
+                .expect("a question names itself")
+                .to_string();
+            let (Gate::Scope { options, .. }
+            | Gate::Web { options, .. }
+            | Gate::Link { options, .. }
+            | Gate::Tool { options, .. }) = top;
+            let mut saving = 0;
+            for o in options {
+                let wire = match kind.as_str() {
+                    "scope" => {
+                        json!({"type": "answer_scope_grant", "decision_id": id, "option": o.value})
+                    }
+                    "web" => {
+                        json!({"type": "answer_web_approval", "decision_id": id, "answer": o.value})
+                    }
+                    "link" => {
+                        json!({"type": "answer_link_ask", "decision_id": id, "answer": o.value})
+                    }
+                    _ => json!({"type": "answer_tool_approval", "op_id": id, "answer": o.value}),
+                };
+                let intent: WireIntent = serde_json::from_value(wire)
+                    .unwrap_or_else(|e| panic!("{kind} {}: the page cannot say it: {e}", o.value));
+                let saves = ahma_tui::controller::is_saving_answer(
+                    state,
+                    &crate::frontend::to_intent(intent),
+                );
+                assert_eq!(!o.allowed, saves, "{kind} {}", o.value);
+                saving += usize::from(saves);
+            }
+            saving
+        }
+
+        let mut browser = gui_state();
+        browser.approval = Some(ahma_tui::state::ApprovalGate::new(
+            "op1",
+            "list_dir",
+            "list the folder",
+        ));
+        assert_eq!(check(&browser), 1, "always allow");
+        browser.link_ask = Some(link_gate("github.com", false));
+        assert_eq!(check(&browser), 4, "the four lasting answers");
+        web_question(&mut browser, "example.com");
+        assert_eq!(check(&browser), 1, "always");
+        scope_gate(&mut browser);
+        assert!(check(&browser) >= 2, "always and a 24-hour lease");
     }
 
     /// The values the page sends back, as `links::policy::LinkChoice::value`
